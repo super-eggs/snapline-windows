@@ -2,14 +2,14 @@
 
 function createCaptureTools(overlay, toolbar, source, say, english) {
   const copy = english ? {
-    tools: ['Move or resize selection', 'Pen', 'Rectangle', 'Ellipse', 'Line', 'Arrow', 'Text', 'Mosaic', 'Eraser'],
+    tools: ['Move or resize selection', 'Pen', 'Highlighter', 'Rectangle', 'Ellipse', 'Line', 'Arrow', 'Text', 'Mosaic', 'Eraser'],
     colors: ['Orange red', 'Gold', 'Green', 'Blue', 'White', 'Black'],
     undo: 'Undo (Ctrl+Z)', redo: 'Redo (Ctrl+Y)', color: 'Annotation color', width: 'Stroke width',
     picker: 'Color picker', text: 'Annotation text', apply: 'Apply', textAdded: 'Drag the text to adjust its position.',
     findColor: 'Point at the image to sample its original color. Click or press C to copy. Shift switches HEX / RGB.',
     copied: value => `Copied ${value}.`, copyFailed: value => `Picked ${value}. Clipboard access is unavailable.`,
   } : {
-    tools: ['移动或调整选区', '画笔', '矩形', '椭圆', '直线', '箭头', '文字', '马赛克', '橡皮擦'],
+    tools: ['移动或调整选区', '画笔', '荧光笔', '矩形', '椭圆', '直线', '箭头', '文字', '马赛克', '橡皮擦'],
     colors: ['橙红色', '金黄色', '绿色', '蓝色', '白色', '黑色'],
     undo: '撤销（Ctrl+Z）', redo: '重做（Ctrl+Y）', color: '标注颜色', width: '标注线宽',
     picker: '取色器', text: '标注文字', apply: '确定', textAdded: '可以直接拖动文字调整位置。',
@@ -26,11 +26,12 @@ function createCaptureTools(overlay, toolbar, source, say, english) {
   options.className = 'demo-capture-options';
   options.hidden = true;
   toolbar.prepend(options);
-  const kinds = ['hand', 'pen', 'rectangle', 'ellipse', 'line', 'arrow', 'text', 'mosaic', 'eraser'];
+  const kinds = ['hand', 'pen', 'marker', 'rectangle', 'ellipse', 'line', 'arrow', 'text', 'mosaic', 'eraser'];
   const colors = ['#ff4500', '#ffd700', '#32cd32', '#1e90ff', '#ffffff', '#000000'];
   let region, picked, textStart;
   let mode = 'hand';
   let ink = colors[0];
+  let markerInk = colors[1];
   let width = 3;
   let hex = true;
   let history = [[]];
@@ -90,7 +91,8 @@ function createCaptureTools(overlay, toolbar, source, say, english) {
   palette.button.firstChild.style.background = ink;
   colors.forEach((color, index) => {
     const button = makeButton('', copy.colors[index], () => {
-      ink = color;
+      if (mode === 'marker') markerInk = color;
+      else ink = color;
       palette.button.firstChild.style.background = color;
       closeChoices();
       palette.button.focus({ preventScroll: true });
@@ -163,6 +165,7 @@ function createCaptureTools(overlay, toolbar, source, say, english) {
   }
 
   function refresh() {
+    palette.button.firstChild.style.background = mode === 'marker' ? markerInk : ink;
     for (const button of [...toolButtons, picker]) {
       button.setAttribute('aria-pressed', String(button.dataset.captureTool === mode));
     }
@@ -198,7 +201,14 @@ function createCaptureTools(overlay, toolbar, source, say, english) {
     if (!rect) return;
     canvas.width = original.width = rect.w;
     canvas.height = original.height = rect.h;
-    originalContext.drawImage(source, rect.x, rect.y, rect.w, rect.h, 0, 0, rect.w, rect.h);
+    refreshBackground();
+  }
+
+  // Pointer toggles change only the base pixels. Keep annotations and undo history intact.
+  function refreshBackground() {
+    if (!region) return;
+    const { x, y, w, h } = region;
+    originalContext.drawImage(source, x, y, w, h, 0, 0, w, h);
     render();
   }
 
@@ -249,7 +259,9 @@ function createCaptureTools(overlay, toolbar, source, say, english) {
         }
       }
     }
+    if (mark.highlight) context.globalAlpha = .45;
     context.stroke();
+    context.globalAlpha = 1;
   }
 
   function render(marks = history[position], draft = null) {
@@ -390,7 +402,9 @@ function createCaptureTools(overlay, toolbar, source, say, english) {
       input.focus({ preventScroll: true });
       return null;
     }
-    return { kind: mode, start, end: start, points: [start], ink, width, remaining: history[position] };
+    const highlight = mode === 'marker';
+    return { kind: highlight ? 'pen' : mode, start, end: start, points: [start], highlight,
+      ink: highlight ? markerInk : ink, width: highlight ? width * 5 : width, remaining: history[position] };
   }
 
   function penNear(mark, target) {
@@ -489,5 +503,5 @@ function createCaptureTools(overlay, toolbar, source, say, english) {
     return true;
   }
 
-  return { canvas, setRegion, begin, update, finish, hover, handleKey, commitText, canMoveText };
+  return { canvas, setRegion, refreshBackground, begin, update, finish, hover, handleKey, commitText, canMoveText };
 }

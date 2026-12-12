@@ -76,9 +76,7 @@ kbd { font: inherit; }
 .preview-stage { display: block; margin: auto; width: 620px; max-width: calc(100% - 64px); padding: 0; border: 0; border-radius: 9px; background: #222; overflow: hidden; box-shadow: 0 16px 35px -14px #19305055; cursor: zoom-in; }
 .demo-panel:has(.preview-stage) { padding-bottom: 38px; }
 .preview-stage img { width: 100%; }
-.capture-stage { display: flex; align-items: center; flex-direction: column; gap: 22px; padding: 0 24px 16px; }
-.capture-example { border: 1px solid #b5c7df; box-shadow: 0 10px 25px #304e7614; }
-.capture-toolbar { width: 645px; border-radius: 7px; box-shadow: 0 8px 20px #304e761c; }
+.capture-toolbar { width: 428px; box-shadow: 0 8px 20px #102a5066; }
 .pin-stage { max-width: 480px; margin: auto; padding: 0 24px 12px; }
 .pin-stage img { border: 1px solid #e1d5c3; box-shadow: 0 16px 35px -16px #57452e55; }
 .pin-stage p { font-size: 11px; color: var(--muted); text-align: center; margin-top: 15px; }
@@ -268,9 +266,6 @@ dialog > img { max-width: 100%; max-height: calc(92dvh - 60px); object-fit: cont
   .shelf-stage img { width: 760px; min-width: 760px; margin: 0; flex-shrink: 0; }
   .preview-stage { max-width: calc(100% - 28px); }
   .demo-panel:has(.preview-stage) { padding-bottom: 28px; min-height: 340px; }
-  .capture-stage { padding-inline: 14px; gap: 20px; }
-  .capture-example { width: 260px; }
-  .capture-toolbar { width: 100%; }
   .pin-stage { max-width: 320px; padding-inline: 14px; }
   .pin-stage p { font-size: 9px; }
   .demo-footer { padding: 12px 15px; display: block; font-size: 8px; line-height: 1.9; }

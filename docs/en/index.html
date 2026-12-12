@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f6f8fc">
-  <meta name="description" content="Snapline is a Windows screenshot tool for collecting, annotating, and pinning captures. The OCR edition extracts Chinese and English text directly from screenshots offline.">
+  <meta name="description" content="Capture, annotate and pin screenshots on Windows. Browse previous shots mid-capture, include your pointer, or highlight a detail. Offline Chinese and English OCR is available.">
   <meta property="og:title" content="Snapline · Keep your screenshots within reach">
-  <meta property="og:description" content="Capture, hang, and reuse your screenshots with Snapline for Windows.">
+  <meta property="og:description" content="Browse earlier shots without losing your selection. Try capture history, pointer controls and the highlighter in your browser.">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="en_US">
   <title>Snapline · Keep your screenshots within reach</title>
@@ -16,11 +16,11 @@
   <link rel="alternate" hreflang="x-default" href="https://snapline-windows.pages.dev/">
   <link rel="icon" href="../images/app.ico">
   <link rel="stylesheet" href="../style.css">
-  <link rel="stylesheet" href="../desktop-demo.css">
+  <link rel="stylesheet" href="../desktop-demo.css?v=1.2.0">
   <script src="../script.js" defer></script>
-  <script src="../capture-tools.js" defer></script>
+  <script src="../capture-tools.js?v=1.2.0" defer></script>
   <script src="../desktop-snapshot.js" defer></script>
-  <script src="../desktop-demo.js" defer></script>
+  <script src="../desktop-demo.js?v=1.2.0" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -41,6 +41,7 @@
         <h1 id="hero-title">Your screenshots,<br><span>always at hand.</span></h1>
       </div>
       <div class="hero-details">
+        <a class="release-teaser" href="#panel-capture"><strong>v1.2.0</strong> Capture history &amp; pointer controls <span aria-hidden="true">↘</span></a>
         <p class="hero-description">Keep your latest screenshots on a line at the top of your screen. Copy them in a click, mark up the details, or pin them right where you need them.</p>
         <div class="hero-actions"><a class="button primary" href="#download">Download <span aria-hidden="true">↗</span></a><a class="text-link" href="#try">Try the demo <span aria-hidden="true">↓</span></a></div>
       </div>
@@ -57,7 +58,15 @@
             <button type="button" data-action="reset">Reset</button>
           </div>
         </div>
+        <div class="demo-replay-bar" role="group" aria-label="Capture history and pointer controls" hidden>
+          <span>History</span>
+          <button type="button" data-action="older" aria-keyshortcuts=", PageUp">‹ Older</button>
+          <button type="button" data-action="newer" aria-keyshortcuts=". PageDown">Newer ›</button>
+          <button type="button" data-action="pointer" aria-keyshortcuts="Control+m">Show pointer</button>
+          <button type="button" data-action="back" aria-keyshortcuts="Escape" hidden>Back to capture</button>
+        </div>
         <div class="demo-desktop">
+          <div class="demo-replay" hidden></div>
           <div class="demo-shelf" aria-label="Screenshot shelf">
             <canvas class="demo-rope" aria-hidden="true"></canvas>
             <div class="demo-shots" aria-label="Recent screenshots"></div>
@@ -158,13 +167,13 @@
         <div class="section-heading reveal"><h2 id="features-title">Capture it. Hang it up.<br><span class="muted-heading">Use it when you need it.</span></h2><p>Find the screenshot you just took and get right back to work.</p></div>
         <div class="showcase reveal">
           <div class="demo-tabs" role="tablist" aria-label="Explore Snapline features">
-            <button id="tab-shelf" type="button" role="tab" aria-selected="true" aria-controls="panel-shelf" tabindex="0">Shelf</button>
+            <button id="tab-shelf" type="button" role="tab" aria-selected="false" aria-controls="panel-shelf" tabindex="-1">Shelf</button>
             <button id="tab-preview" type="button" role="tab" aria-selected="false" aria-controls="panel-preview" tabindex="-1">Preview</button>
-            <button id="tab-capture" type="button" role="tab" aria-selected="false" aria-controls="panel-capture" tabindex="-1">Capture</button>
+            <button id="tab-capture" type="button" role="tab" aria-selected="true" aria-controls="panel-capture" tabindex="0">Capture</button>
             <button id="tab-ocr" type="button" role="tab" aria-selected="false" aria-controls="ocr" tabindex="-1">OCR</button>
             <button id="tab-pin" type="button" role="tab" aria-selected="false" aria-controls="panel-pin" tabindex="-1">Pin</button>
           </div>
-          <div id="panel-shelf" class="demo-panel shelf-panel" role="tabpanel" aria-labelledby="tab-shelf" tabindex="0">
+          <div id="panel-shelf" class="demo-panel shelf-panel" role="tabpanel" aria-labelledby="tab-shelf" tabindex="0" hidden>
             <div class="demo-copy"><h3>Your latest capture, one click away.</h3><p>Move your pointer to the top of the screen or press Ctrl+Alt+T to open the shelf. Click to copy, double-click to preview, or scroll through recent shots.</p></div>
             <div class="shelf-stage"><img src="../images/01-desktop-shelf.png" alt="The shelf displays screenshots in their original proportions" width="1440" height="246" loading="lazy"></div>
           </div>
@@ -172,9 +181,24 @@
             <div class="demo-copy"><h3>Zoom in and show what matters.</h3><p>Zoom, rotate, and annotate in the same window. Saving updates the app's copy and preserves the original file.</p></div>
             <button class="screenshot-button preview-stage" data-image="../images/03-annotation.png" data-title="Preview and annotation in the Windows app" aria-label="Enlarge the preview and annotation screenshot"><img src="../images/03-annotation.png" alt="A design mockup with a detail circled in the annotation window" width="1100" height="760" loading="lazy"></button>
           </div>
-          <div id="panel-capture" class="demo-panel" role="tabpanel" aria-labelledby="tab-capture" tabindex="0" hidden>
-            <div class="demo-copy"><h3>Capture a detail and point it out.</h3><p>Press F1, drag to select an area, or choose a detected control. Open the color picker to copy HEX or RGB values from the selection.</p></div>
-            <a class="capture-stage" href="#try" data-try-capture><img class="capture-example" src="../images/en-capture-annotation.png" alt="" width="301" height="201" loading="lazy"><img class="capture-toolbar" src="../images/04-capture-toolbar.png" alt="" width="645" height="42" loading="lazy"><span class="button primary">Try the capture tools <span aria-hidden="true">↑</span></span></a>
+          <div id="panel-capture" class="demo-panel" role="tabpanel" aria-labelledby="tab-capture" tabindex="0">
+            <div class="capture-guide">
+              <div class="capture-intro">
+                <p class="eyebrow">NEW IN SNAPLINE 1.2.0</p>
+                <h3>Go back a shot.<br>Keep your selection.</h3>
+                <p>After selecting an area with <kbd>F1</kbd>, use <kbd>,</kbd> and <kbd>.</kbd> to browse earlier shots. Press <kbd>Esc</kbd> to return to your selection.</p>
+                <p>Writing a guide? Press <kbd>Ctrl+M</kbd> to include the pointer where it was when you started, then highlight the important part.</p>
+                <a class="text-link" href="#try" data-try-capture>Try it on the demo desktop <span aria-hidden="true">↑</span></a>
+              </div>
+              <div class="capture-preview">
+                <div class="capture-sample">
+                  <img src="../images/en-capture-annotation.png" alt="A note annotated with an arrow" width="301" height="201" loading="lazy">
+                  <svg viewBox="0 0 28 36" aria-hidden="true"><path d="M2 2V29L9 22L15 34L21 31L15 19H26Z" fill="white" stroke="#14233c" stroke-width="2" stroke-linejoin="round"/></svg>
+                </div>
+                <img class="capture-toolbar" src="../images/08-capture-toolbar.png" width="428" height="34" alt="Snapline capture toolbar with highlighter, mosaic, pin and copy tools" loading="lazy">
+              </div>
+            </div>
+            <p class="capture-tip">On Windows, the control under your pointer lights up first. Scroll to change levels, press <kbd>Tab</kbd> for windows or controls, <kbd>R</kbd> for your last region, or <kbd>C</kbd> to pick a color after selecting.</p>
           </div>
           <div id="ocr" class="demo-panel" role="tabpanel" aria-labelledby="tab-ocr" tabindex="0" hidden>
             <div class="demo-copy">
@@ -188,7 +212,7 @@
             <div class="demo-copy"><h3>Keep your reference in view.</h3><p>Press F3 to pin an image, text, or a color from the clipboard. Drag to move it, scroll to resize it, or hold Ctrl while scrolling to change opacity.</p></div>
             <div class="pin-stage"><img src="../images/en-pinned-image.png" alt="Sample image titled A good idea" width="640" height="400" loading="lazy"><p>Pins last for the current session. Save as PNG to keep a copy.</p></div>
           </div>
-          <div class="demo-footer"><span>Sample images and screenshots of the Windows app. Some screenshots show the Chinese interface.</span><span>Some features shown are in development.</span></div>
+          <div class="demo-footer"><span>Sample images and screenshots of the Windows app. Some screenshots show the Chinese interface.</span><span>Both editions include history and pointer controls.</span></div>
         </div>
       </div>
     </section>
@@ -220,7 +244,7 @@
         <details><summary>Does Snapline read clipboard text or history?</summary><div><p>Automatic collection reads newly copied images only. Snapline reads the current clipboard image, text, or color when you choose Pin to desktop.</p></div></details>
         <details><summary>What happens to pinned images when I quit?</summary><div><p>Pins last for the current session. Press Ctrl+S on a pin to save it as a PNG. Image copies saved to the shelf stay on your PC.</p></div></details>
         <details><summary>Why does Windows say the publisher is unknown?</summary><div><p>The app and installer are unsigned, so Windows may show an unknown publisher or SmartScreen prompt. Download from the GitHub release linked on this page and check the SHA-256 checksum supplied with that release.</p></div></details>
-        <details><summary>Does the download include every feature shown here?</summary><div><p>This page demos some features from the development version. Check the release notes before downloading, or build the development version from source.</p></div></details>
+        <details><summary>How is browsing history different from reusing a region?</summary><div><p>History shows the image as it was saved, including any captured pointer. Pressing R selects the same area on the current screen. Snapline remembers up to 20 regions per session. Saved shelf images remain available after a restart.</p></div></details>
       </div>
     </section>
     <section class="changelog-section container" id="changelog" aria-labelledby="changelog-title">
@@ -469,7 +493,7 @@
           <!-- downloads:end -->
           <a class="portable-link" href="#changelog">Portable ZIPs and changelog <span aria-hidden="true">↑</span></a>
           <p class="download-system">Windows 10 / 11 x64 · .NET Framework 4.8</p>
-          <p class="release-note">The demo includes development features. See the <a href="https://github.com/super-eggs/snapline-windows/releases/latest" target="_blank" rel="noopener noreferrer">release notes</a> for what's in the current download.</p>
+          <p class="release-note">Both editions include history, pointer controls and a highlighter. Choose the OCR edition to extract text offline.</p>
           <a class="source-link" href="https://github.com/super-eggs/snapline-windows" target="_blank" rel="noopener noreferrer">View source and build instructions <span aria-hidden="true">↗</span></a>
         </div>
       </div>

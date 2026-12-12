@@ -28,6 +28,11 @@
     annotate: 'Choose Pen or Arrow, then drag on the image to annotate.',
     saved: 'Saved to the demo copy.',
     captureReady: 'The entire desktop is selected. Reselect an area or use the toolbar to annotate, pick a color, or save.',
+    replay: (name, n, total) => `History ${n} / ${total} · ${name}`,
+    resumed: 'Back to your current capture.',
+    showPointer: 'Show pointer', hidePointer: 'Hide pointer',
+    pointerOn: 'The demo pointer is at the center of the desktop. Include it in your selection to keep it.',
+    pointerOff: 'The pointer is hidden. Your annotations are unchanged.',
     savedCapture: 'PNG download started. You can keep editing this capture.',
     design: 'Design review',
     weekend: 'Weekend ideas',
@@ -59,6 +64,11 @@
     annotate: '选择画笔或箭头后，在图片上拖动标注。',
     saved: '已保存到演示副本。',
     captureReady: '已选中整个示例桌面。可重新框选，也可直接用工具栏标注、取色或保存。',
+    replay: (name, n, total) => `截图历史 ${n} / ${total} · ${name}`,
+    resumed: '已返回本次截图，选区和标注已保留。',
+    showPointer: '显示指针', hidePointer: '隐藏指针',
+    pointerOn: '示例指针在桌面中央，框选时把它一起选进去即可保留。',
+    pointerOff: '已隐藏指针，标注不受影响。',
     savedCapture: '已开始下载 PNG，可以继续编辑这次截图。',
     design: '页面设计评审',
     weekend: '周末灵感',
@@ -77,7 +87,9 @@
   const captureFrame = find('.demo-capture-frame');
   const selection = find('.demo-selection');
   const captureActions = find('.demo-capture-actions');
-  const sceneLayers = [...desktop.children].filter(layer => layer !== capture && layer !== captureActions);
+  const replayBar = find('.demo-replay-bar');
+  const replay = find('.demo-replay');
+  const sceneLayers = [...desktop.children].filter(layer => ![capture, captureActions, replay].includes(layer));
   const shelf = find('.demo-shelf');
   const shots = find('.demo-shots');
   const rope = find('.demo-rope');
@@ -102,6 +114,7 @@
   let tool = 'pen';
   let ink = '#ff4500';
   let history = [];
+  let replayIndex = -1, pointerPatch;
   let tourTimer, tourSteps, highlighted, autoObserver;
 
   function canvasCopy(image, x = 0, y = 0, w = image.width, h = image.height) {
@@ -257,6 +270,7 @@
 
   function setCaptureView(active) {
     capture.hidden = !active;
+    replayBar.hidden = !active || Boolean(tourSteps);
     for (const layer of sceneLayers) layer.inert = active;
     button('capture').hidden = active;
     button('whole').hidden = !active;
@@ -266,16 +280,71 @@
 
   function endCapture() {
     if (gesture?.kind === 'crop') gesture = null;
+    if (replayIndex >= 0) showHistory(-1);
+    pointerPatch = null;
     setCaptureView(false);
     captureActions.removeAttribute('data-dragging');
     drawCrop(null);
   }
 
   function startCapture() {
+    if (!capture.hidden) return;
     paintDesktopSnapshot(desktop, captureFrame, snapshotAssets);
     setCaptureView(true);
     drawCrop(null);
+    showHistory(-1);
     say(messages.startCapture);
+  }
+
+  function showHistory(index) {
+    if (index >= images.length || gesture) return;
+    const focus = document.activeElement;
+    replayIndex = Math.max(-1, index);
+    const live = replayIndex < 0;
+    replay.hidden = live;
+    capture.inert = captureActions.inert = !live;
+    button('older').disabled = replayIndex === images.length - 1;
+    button('newer').disabled = live;
+    button('back').hidden = live;
+    button('whole').hidden = button('pointer').hidden = !live;
+    button('pointer').textContent = pointerPatch ? messages.hidePointer : messages.showPointer;
+    if (live) {
+      replay.replaceChildren();
+      say(messages.resumed);
+    } else {
+      // These are the demo shelf's own canvases. Keep the selection and its undo stack underneath.
+      const image = images[replayIndex];
+      replay.replaceChildren(image.canvas);
+      say(messages.replay(image.name, replayIndex + 1, images.length));
+    }
+    if (demo.contains(focus) && (focus.disabled || focus.closest('[hidden], [inert]')))
+      (live ? capture : button('back')).focus({ preventScroll: true });
+  }
+
+  function togglePointer() {
+    if (replayIndex >= 0 || gesture) return;
+    const context = captureFrame.getContext('2d');
+    const x = Math.floor(captureFrame.width / 2), y = Math.floor(captureFrame.height / 2);
+    context.save();
+    context.resetTransform();
+    if (pointerPatch) {
+      context.drawImage(pointerPatch, x - 3, y - 3);
+      pointerPatch = null;
+    } else {
+      pointerPatch = canvasCopy(captureFrame, x - 3, y - 3, 32, 38);
+      context.translate(x, y);
+      context.fillStyle = 'white';
+      context.strokeStyle = '#14233c';
+      context.lineWidth = 2;
+      context.lineJoin = 'round';
+      const arrow = new Path2D('M0 0V27L7 20L13 32L19 29L13 17H24Z');
+      context.fill(arrow);
+      context.stroke(arrow);
+    }
+    context.restore();
+    captureTools.refreshBackground();
+    button('pointer').textContent = pointerPatch ? messages.hidePointer : messages.showPointer;
+    say(pointerPatch ? messages.pointerOn : messages.pointerOff);
   }
 
   function collect() {
@@ -705,6 +774,10 @@
   }
 
   const actions = {
+    older: () => showHistory(replayIndex + 1),
+    newer: () => showHistory(replayIndex - 1),
+    back: () => showHistory(-1),
+    pointer: togglePointer,
     capture: () => {
       startCapture();
       button('whole').focus({ preventScroll: true });
@@ -783,6 +856,20 @@
     const togglesTour = event.target === button('tour') && (event.key === 'Enter' || event.key === ' ');
     if (!togglesTour) stopTour();
     if (!capture.hidden) {
+      if (!event.target.matches('textarea')) {
+        const plain = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+        let action;
+        if (plain && [',', 'PageUp'].includes(event.key)) action = actions.older;
+        else if (plain && ['.', 'PageDown'].includes(event.key) && replayIndex >= 0) action = actions.newer;
+        else if (event.key === 'Escape' && replayIndex >= 0) action = actions.back;
+        else if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'm' && replayIndex < 0) action = togglePointer;
+        if (action) {
+          event.preventDefault();
+          if (!event.repeat) action();
+          return;
+        }
+        if (replayIndex >= 0) return;
+      }
       if (captureTools.handleKey(event)) {
         event.preventDefault();
         return;
@@ -816,9 +903,11 @@
     if (demo.hidden || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     stopTour();
-    startCapture();
-    drawCrop(whole());
-    say(messages.captureReady);
+    if (capture.hidden) {
+      startCapture();
+      drawCrop(whole());
+      say(messages.captureReady);
+    } else if (replayIndex >= 0) showHistory(-1);
     location.hash = 'try';
     document.querySelector('#try').scrollIntoView();
     capture.focus({ preventScroll: true });
