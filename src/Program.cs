@@ -19,7 +19,8 @@ namespace Snapline
         private uint clipboardSequence;
         private uint pendingClipboardSequence;
         private DateTime clipboardRetryAt;
-        private bool clipboardBusy, copyingCapture, exiting;
+        private bool clipboardBusy, clipboardQueued, copyingCapture, exiting;
+        private TimeSpan clipboardFallback;
         private Store store;
         private Shelf shelf;
         private HotkeyMessageWindow hotkeySource;
@@ -36,6 +37,7 @@ namespace Snapline
         private bool pinBusy, shortcutDialogOpen, pinDemo;
         private sealed class ClipboardPin { internal BitmapSource Image; internal uint Sequence; }
         private CaptureWindow captureWindow;
+        private CaptureHistory captureHistory;
         private bool captureStarting;
         private bool demo;
         private bool captureDemo;
@@ -104,6 +106,7 @@ namespace Snapline
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Snapline");
             if (demo) demoRoot = data;
             store = new Store(data, deferHistory: !demo);
+            captureHistory = new CaptureHistory(store);
             pins = new PinBoard(CopyPinnedImage, CopyPickedColor, captureDemo || pinDemo);
             store.Error += delegate(string text) { Dispatcher.BeginInvoke(new Action(delegate { ShowShelfStatus(text); })); };
             SetupTray();
@@ -119,7 +122,8 @@ namespace Snapline
                 SetupResidentEntry();
                 SetupCollector();
                 clipboardSequence = Native.GetClipboardSequenceNumber();
-                clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+                clipboardFallback = TimeSpan.FromMilliseconds(hotkeySource.ListenForClipboard(QueueClipboard) ? 5000 : 350);
+                clipboardTimer = new DispatcherTimer { Interval = clipboardFallback };
                 clipboardTimer.Tick += delegate { CollectClipboard(); };
                 clipboardTimer.Start();
             }
@@ -392,7 +396,7 @@ namespace Snapline
                 if (exiting) return;
                 captureWindow = new CaptureWindow(image, async delegate(BitmapSource result)
                 {
-                    await store.AddAsync(delegate { return result; });
+                    await store.AddAsync(delegate { return result; }, stored: captureWindow.Remember);
                     if (!captureDemo && !exiting && !await CopyCaptureAsync(result)) return false;
                     if (tray != null && !exiting)
                     {
@@ -401,8 +405,9 @@ namespace Snapline
                         tray.ShowBalloonTip(2000);
                     }
                     return true;
-                }, CopyPickedColor, delegate(BitmapSource result) { pins.Show(result); });
+                }, CopyPickedColor, delegate(BitmapSource result) { pins.Show(result); }, captureHistory);
                 if (captureDemo) captureWindow.ShowInTaskbar = true;
+                if (!demo) captureWindow.PrepareHover();
                 captureWindow.ShowDialog();
             }
             catch (Exception ex)
@@ -463,6 +468,8 @@ namespace Snapline
             try
             {
                 if (demo) { pins.Show(PinBoard.FromText("#2580DB"), uint.MaxValue); return; }
+                uint current = Native.GetClipboardSequenceNumber();
+                if (current != 0 && pins.ShowExisting(current) != null) return;
                 if (pinWorker == null) pinWorker = new ImageWorker();
                 var content = await pinWorker.Run(delegate
                 {
@@ -499,16 +506,30 @@ namespace Snapline
                 }, store.Report);
             collector.Start();
         }
+        private void QueueClipboard()
+        {
+            if (clipboardQueued || exiting) return;
+            clipboardQueued = true;
+            // Leave the native message handler before accessing OLE, and coalesce
+            // multiple notifications from one owner publishing several formats.
+            Dispatcher.BeginInvoke(new Action(delegate { clipboardQueued = false; CollectClipboard(); }));
+        }
         private async void CollectClipboard()
         {
             if (clipboardBusy || copyingCapture || exiting) return;
             uint sequence = Native.GetClipboardSequenceNumber();
             bool retryPending = store.HasPendingClipboard;
+            clipboardTimer.Interval = clipboardFallback;
             if (!retryPending && sequence == clipboardSequence) return;
             if (!store.Settings.ClipboardEnabled) { clipboardSequence = sequence; return; }
             if (retryPending)
             {
-                if (DateTime.UtcNow < clipboardRetryAt) return;
+                TimeSpan remaining = clipboardRetryAt - DateTime.UtcNow;
+                if (remaining > TimeSpan.Zero)
+                {
+                    if (remaining < clipboardFallback) clipboardTimer.Interval = remaining;
+                    return;
+                }
                 sequence = pendingClipboardSequence;
             }
             try
@@ -527,13 +548,14 @@ namespace Snapline
                 }, true);
                 if (Native.GetClipboardSequenceNumber() == sequence) clipboardSequence = sequence;
             }
-            catch (System.Runtime.InteropServices.ExternalException) { /* A busy clipboard is retried next tick. */ }
+            catch (System.Runtime.InteropServices.ExternalException) { clipboardTimer.Interval = TimeSpan.FromMilliseconds(350); }
             catch (Exception)
             {
                 if (store.HasPendingClipboard)
                 {
                     pendingClipboardSequence = sequence;
                     clipboardRetryAt = DateTime.UtcNow.AddSeconds(5);
+                    clipboardTimer.Stop(); clipboardTimer.Start();
                     ShowShelfStatus("图片尚未保存，已保留并等待重试，请检查磁盘空间与权限。");
                 }
                 else
@@ -542,7 +564,11 @@ namespace Snapline
                     ShowShelfStatus("剪贴板图片无法收集，可尝试手动导入。");
                 }
             }
-            finally { clipboardBusy = false; }
+            finally
+            {
+                clipboardBusy = false;
+                if (!store.HasPendingClipboard && Native.GetClipboardSequenceNumber() != sequence) QueueClipboard();
+            }
         }
         private void SetupTray()
         {

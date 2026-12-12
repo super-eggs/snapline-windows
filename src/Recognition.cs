@@ -81,9 +81,9 @@ namespace Snapline
                         Task<string> errors = process.StandardError.ReadToEndAsync();
                         try
                         {
-                            byte[] png = Store.Encode(image);
+                            var png = Store.EncodeBuffer(image);
                             cancellation.ThrowIfCancellationRequested();
-                            using (Stream input = process.StandardInput.BaseStream) input.Write(png, 0, png.Length);
+                            using (Stream input = process.StandardInput.BaseStream) input.Write(png.Array, png.Offset, png.Count);
                         }
                         catch (IOException)
                         {

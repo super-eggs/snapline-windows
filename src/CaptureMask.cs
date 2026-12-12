@@ -8,11 +8,15 @@ namespace Snapline
     {
         private const int TileSize = 64;
         private readonly VisualCollection tiles;
+        private readonly int columns, rows;
+        private Rect previous = Rect.Empty;
         private readonly Brush dim = new SolidColorBrush(Color.FromArgb(130, 0, 0, 0));
 
         internal CaptureMask(int width, int height)
         {
             tiles = new VisualCollection(this);
+            columns = (width + TileSize - 1) / TileSize;
+            rows = (height + TileSize - 1) / TileSize;
             IsHitTestVisible = false;
             dim.Freeze();
             for (int y = 0; y < height; y += TileSize)
@@ -28,8 +32,36 @@ namespace Snapline
 
         internal void Reveal(Rect selection)
         {
-            // Separate visuals keep WPF from repainting the full desktop when an edge moves.
-            foreach (Tile tile in tiles) tile.Reveal(selection, dim);
+            if (selection == previous) return;
+            // Only tiles touched by the symmetric difference can change. Each tile
+            // redraws its final opening, including subpixel edges and corner overlaps.
+            var common = Rect.Intersect(previous, selection);
+            UpdateOutside(previous, common, selection);
+            UpdateOutside(selection, common, selection);
+            previous = selection;
+        }
+
+        private void UpdateOutside(Rect area, Rect common, Rect selection)
+        {
+            if (area.IsEmpty || area == common) return;
+            if (common.IsEmpty)
+            {
+                UpdateTiles(area.Left, area.Top, area.Right, area.Bottom, selection);
+                return;
+            }
+            UpdateTiles(area.Left, area.Top, area.Right, common.Top, selection);
+            UpdateTiles(area.Left, common.Bottom, area.Right, area.Bottom, selection);
+            UpdateTiles(area.Left, common.Top, common.Left, common.Bottom, selection);
+            UpdateTiles(common.Right, common.Top, area.Right, common.Bottom, selection);
+        }
+
+        private void UpdateTiles(double left, double top, double right, double bottom, Rect selection)
+        {
+            if (left >= right || top >= bottom) return;
+            int x1 = Math.Max(0, (int)(left / TileSize)), x2 = Math.Min(columns, (int)Math.Ceiling(right / TileSize));
+            int y1 = Math.Max(0, (int)(top / TileSize)), y2 = Math.Min(rows, (int)Math.Ceiling(bottom / TileSize));
+            for (int y = y1; y < y2; ++y)
+                for (int x = x1; x < x2; ++x) ((Tile)tiles[y * columns + x]).Reveal(selection, dim);
         }
 
         private sealed class Tile : DrawingVisual

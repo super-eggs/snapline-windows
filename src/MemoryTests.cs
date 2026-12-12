@@ -53,7 +53,14 @@ namespace Snapline
             store.Add(BitmapSource.Create(1200, 800, 96, 96, PixelFormats.Bgra32, null, new byte[1200 * 800 * 4], 1200 * 4));
             store.Add(BitmapSource.Create(600, 1200, 96, 96, PixelFormats.Bgra32, null, new byte[600 * 1200 * 4], 600 * 4));
             var restored = new Store(store.Root);
-            check(restored.Items.All(shot => shot.Image.IsFrozen && Math.Max(shot.Image.PixelWidth, shot.Image.PixelHeight) == 420), "history decodes portrait and landscape images directly at thumbnail resolution");
+            double dpi = Native.MaxDisplayScale();
+            check(restored.Items.Count == 2 && restored.Items.All(shot => shot.Image.IsFrozen
+                && shot.Image.PixelWidth <= Store.CardWidth * dpi + 1 && shot.Image.PixelHeight <= Store.CardHeight * dpi + 1
+                && Math.Max(shot.Image.PixelWidth, shot.Image.PixelHeight) <= 420),
+                "portrait and landscape history decode within the attached displays' pixel budget");
+            check(Store.ThumbnailScale(1920, 1080, 1) == 180.0 / 1920 && Store.ThumbnailScale(1920, 1080, 2) == 360.0 / 1920
+                && Store.ThumbnailScale(600, 1200, 2) == 240.0 / 1200 && Store.ThumbnailScale(60, 40, 2) == 1
+                && Store.ThumbnailScale(2000, 800, 3) == 420.0 / 2000, "thumbnail sizing respects high DPI and never upscales or exceeds the decode cap");
             var original = Store.ReadImage(store.Items[0].Path);
             check(original.PixelWidth == 600 && original.PixelHeight == 1200, "thumbnail-only history loading preserves original stored image resolution");
         }

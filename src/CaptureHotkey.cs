@@ -10,6 +10,13 @@ namespace Snapline
     internal sealed class HotkeyMessageWindow : Forms.NativeWindow, IDisposable
     {
         internal event Action<int> Hotkey;
+        private Action clipboardChanged;
+        internal bool ListenForClipboard(Action changed)
+        {
+            if (clipboardChanged == null && !Native.AddClipboardFormatListener(Handle)) return false;
+            clipboardChanged = changed;
+            return true;
+        }
         internal HotkeyMessageWindow()
         {
             CreateHandle(new Forms.CreateParams { Caption = "Snapline Hotkeys", Parent = new IntPtr(-3) });
@@ -17,9 +24,15 @@ namespace Snapline
         protected override void WndProc(ref Forms.Message message)
         {
             if (message.Msg == 0x0312 && Hotkey != null) Hotkey(message.WParam.ToInt32());
+            else if (message.Msg == 0x031D && clipboardChanged != null) clipboardChanged();
             else base.WndProc(ref message);
         }
-        public void Dispose() { DestroyHandle(); }
+        public void Dispose()
+        {
+            if (clipboardChanged != null) Native.RemoveClipboardFormatListener(Handle);
+            clipboardChanged = null;
+            DestroyHandle();
+        }
     }
 
     internal sealed class CaptureHotkey : IDisposable

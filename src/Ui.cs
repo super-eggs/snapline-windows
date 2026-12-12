@@ -10,6 +10,11 @@ namespace Snapline
 {
     internal static class Ui
     {
+        [ThreadStatic] private static ControlTemplate darkButton, lightButton, captureButton;
+        internal static ControlTemplate CaptureTemplate
+        {
+            get { return captureButton ?? (captureButton = ButtonTemplate(true, true)); }
+        }
         internal static readonly FontFamily Font = new FontFamily("Segoe UI, Microsoft YaHei UI");
         internal static readonly Brush Surface = Brush(34, 35, 37);
         internal static readonly Brush Raised = Brush(47, 48, 50);
@@ -40,9 +45,16 @@ namespace Snapline
             ToolTipService.SetInitialShowDelay(button, 550);
             ToolTipService.SetShowDuration(button, 5000);
             AutomationProperties.SetName(button, tip);
+            button.Template = light ? (lightButton ?? (lightButton = ButtonTemplate(true)))
+                                    : (darkButton ?? (darkButton = ButtonTemplate(false)));
+            if (action != null) button.Click += delegate { action(); };
+            return button;
+        }
+        private static ControlTemplate ButtonTemplate(bool light, bool capture = false)
+        {
             var template = new ControlTemplate(typeof(Button));
             var border = new FrameworkElementFactory(typeof(Border), "Surface");
-            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(capture ? 0 : 8));
             border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding("Background") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
             border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding("BorderBrush") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
             border.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
@@ -53,16 +65,14 @@ namespace Snapline
             presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
             border.AppendChild(presenter); template.VisualTree = border;
             var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(Border.BackgroundProperty, light ? Brush(238, 236, 230) : Brush(59, 60, 61), "Surface")); template.Triggers.Add(hover);
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, capture ? Brush(218, 234, 250) : light ? Brush(238, 236, 230) : Brush(59, 60, 61), "Surface")); template.Triggers.Add(hover);
             var pressed = new Trigger { Property = System.Windows.Controls.Button.IsPressedProperty, Value = true };
-            pressed.Setters.Add(new Setter(Border.BackgroundProperty, light ? Brush(226, 220, 209) : Brush(75, 70, 61), "Surface")); template.Triggers.Add(pressed);
+            pressed.Setters.Add(new Setter(Border.BackgroundProperty, capture ? Brush(180, 213, 246) : light ? Brush(226, 220, 209) : Brush(75, 70, 61), "Surface")); template.Triggers.Add(pressed);
             var focus = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
             focus.Setters.Add(new Setter(Border.BorderBrushProperty, Accent, "Surface")); template.Triggers.Add(focus);
             var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
-            disabled.Setters.Add(new Setter(UIElement.OpacityProperty, .4, "Surface")); template.Triggers.Add(disabled);
-            button.Template = template;
-            if (action != null) button.Click += delegate { action(); };
-            return button;
+            disabled.Setters.Add(new Setter(UIElement.OpacityProperty, capture ? .58 : .4, "Surface")); template.Triggers.Add(disabled);
+            return template;
         }
         internal static DropShadowEffect Shadow(double depth, double blur, double opacity)
         {

@@ -12,14 +12,14 @@ using System.Windows.Shapes;
 
 namespace Snapline
 {
-    internal enum AnnotationTool { Hand, Pen, Rectangle, Ellipse, Line, Arrow, Text, Mosaic, Eraser }
+    internal enum AnnotationTool { Hand, Pen, Rectangle, Ellipse, Line, Arrow, Text, Mosaic, Eraser, Marker }
 
     // Both the capture overlay and the image preview edit in original image pixels.
     internal sealed class AnnotationTools
     {
         private readonly InkCanvas canvas;
         private BitmapSource original;
-        private readonly Brush exportBackground;
+        private readonly ImageBrush exportBackground;
         private readonly Dictionary<AnnotationTool, Button> buttons = new Dictionary<AnnotationTool, Button>();
         private readonly List<State> history = new List<State>();
         private int position;
@@ -31,56 +31,81 @@ namespace Snapline
         private Point textOrigin;
         private Size textSize;
         private Color color = Colors.OrangeRed;
+        private Color markerColor = Colors.Gold;
+        private readonly WrapPanel captureOptions;
+        private readonly Action refreshColors;
+        private Button shapes, arrows;
+        private AnnotationTool shape = AnnotationTool.Rectangle, line = AnnotationTool.Arrow;
         private double thickness = 3;
         private Button undo, redo;
         private sealed class State { internal Stroke[] Strokes; internal UIElement[] Children; }
         internal AnnotationTool Tool { get; private set; }
+        internal BitmapSource Original { get { return original; } }
         internal bool HasAnnotations { get { return canvas.Strokes.Count > 0 || canvas.Children.Count > 0; } }
         internal bool IsTextEditing { get { return text != null; } }
         internal WrapPanel Toolbar { get; private set; }
         internal event Action Changed;
 
-        internal AnnotationTools(InkCanvas canvas, BitmapSource original, Brush exportBackground = null)
+        internal AnnotationTools(InkCanvas canvas, BitmapSource original, ImageBrush exportBackground = null, WrapPanel captureOptions = null)
         {
+            this.captureOptions = captureOptions;
             this.canvas = canvas; this.original = original; this.exportBackground = exportBackground;
             canvas.ClipToBounds = true;
             canvas.DefaultDrawingAttributes = new DrawingAttributes { Color = color, Width = thickness, Height = thickness, FitToCurve = true };
             Toolbar = new WrapPanel();
-            foreach (AnnotationTool tool in Enum.GetValues(typeof(AnnotationTool)))
+            bool compact = captureOptions != null;
+            var options = captureOptions ?? Toolbar;
+            var icons = new[] { "hand", "pen", "rectangle", "ellipse", "line", "arrow", "text", "mosaic", "eraser", "marker" };
+            var names = new[] { "拖动 / 调整选区", "画笔", "矩形", "椭圆", "直线", "箭头", "文字（点击输入，Ctrl+Enter 完成，拖动可移动）", "马赛克（拖出矩形）", "橡皮（擦除笔迹，其他标注可撤销）", "荧光笔" };
+            if (compact)
             {
-                AnnotationTool selected = tool;
-                string[] icons = { "hand", "pen", "rectangle", "ellipse", "line", "arrow", "text", "mosaic", "eraser" };
-                string[] names = { "拖动 / 调整选区", "画笔", "矩形", "椭圆", "直线", "箭头", "文字（点击输入，Ctrl+Enter 完成，拖动可移动）", "马赛克（拖出矩形）", "橡皮（擦除笔迹，其他标注可撤销）" };
-                var button = Ui.CompactIconButton(icons[(int)tool], names[(int)tool], delegate { Select(selected); });
-                buttons.Add(tool, button); Toolbar.Children.Add(button);
+                shapes = CaptureUi.Button("shapes", "矩形 / 椭圆", delegate { Toggle(shape); });
+                arrows = CaptureUi.Button("arrows", "箭头 / 直线", delegate { Toggle(line); });
+                Toolbar.Children.Add(shapes); Toolbar.Children.Add(arrows);
             }
-            Toolbar.Children.Add(Ui.CompactDivider());
-            undo = Ui.CompactIconButton("undo", "撤销（Ctrl+Z）", Undo); Toolbar.Children.Add(undo);
-            redo = Ui.CompactIconButton("redo", "重做（Ctrl+Y / Ctrl+Shift+Z）", Redo); Toolbar.Children.Add(redo);
-            Toolbar.Children.Add(Ui.CompactDivider());
-            var colors = Ui.CompactIconButton("color", "标注颜色", null); Toolbar.Children.Add(colors);
+            var order = compact ? new[] { AnnotationTool.Pen, AnnotationTool.Marker, AnnotationTool.Mosaic, AnnotationTool.Text,
+                AnnotationTool.Eraser, AnnotationTool.Hand, AnnotationTool.Rectangle, AnnotationTool.Ellipse, AnnotationTool.Arrow, AnnotationTool.Line }
+                : (AnnotationTool[])Enum.GetValues(typeof(AnnotationTool));
+            foreach (AnnotationTool tool in order)
+            {
+                if (!compact && tool == AnnotationTool.Marker) continue;
+                AnnotationTool selected = tool;
+                bool extra = tool == AnnotationTool.Hand || tool == AnnotationTool.Rectangle || tool == AnnotationTool.Ellipse ||
+                    tool == AnnotationTool.Line || tool == AnnotationTool.Arrow;
+                var button = compact ? CaptureUi.Button(icons[(int)tool], names[(int)tool], delegate { if (extra) Select(selected); else Toggle(selected); })
+                    : Ui.CompactIconButton(icons[(int)tool], names[(int)tool], delegate { Select(selected); });
+                buttons.Add(tool, button); (extra ? options : Toolbar).Children.Add(button);
+            }
+            Toolbar.Children.Add(compact ? CaptureUi.Divider() : Ui.CompactDivider());
+            undo = MakeButton("undo", "撤销（Ctrl+Z）", Undo); Toolbar.Children.Add(undo);
+            redo = MakeButton("redo", "重做（Ctrl+Y / Ctrl+Shift+Z）", Redo); Toolbar.Children.Add(redo);
+            options.Children.Add(compact ? CaptureUi.Divider() : Ui.CompactDivider());
+            var colors = MakeButton("color", "标注颜色", null); options.Children.Add(colors);
             var palette = new StackPanel { Orientation = Orientation.Horizontal };
             var palettePopup = new Popup { PlacementTarget = colors, Placement = PlacementMode.Bottom, StaysOpen = false, AllowsTransparency = true,
-                Child = new Border { Child = palette, Background = Ui.Surface, BorderBrush = Ui.Edge, BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(5), Padding = new Thickness(3) } };
+                Child = new Border { Child = palette, Background = compact ? CaptureUi.Paper : Ui.Surface, BorderBrush = compact ? CaptureUi.Blue : Ui.Edge, BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(compact ? 0 : 5), Padding = new Thickness(3) } };
             var colorButtons = new Dictionary<Color, Button>();
-            Action refreshColors = delegate
+            refreshColors = delegate
             {
-                colors.Foreground = new SolidColorBrush(color);
-                colors.ToolTip = "标注颜色：" + PixelLens.Format(color, false);
+                Color active = Tool == AnnotationTool.Marker ? markerColor : color;
+                colors.Foreground = new SolidColorBrush(active);
+                colors.ToolTip = "标注颜色：" + PixelLens.Format(active, false);
                 foreach (var item in colorButtons)
                 {
-                    item.Value.BorderBrush = item.Key == color ? Ui.Accent : Brushes.Transparent;
-                    item.Value.Background = item.Key == color ? Ui.Selected : Brushes.Transparent;
+                    item.Value.BorderBrush = item.Key == active ? (compact ? CaptureUi.Blue : Ui.Accent) : Brushes.Transparent;
+                    item.Value.Background = item.Key == active ? (compact ? Ui.Brush(215, 234, 253) : Ui.Selected) : Brushes.Transparent;
                 }
             };
             foreach (Color choice in new[] { Colors.OrangeRed, Colors.Gold, Colors.LimeGreen, Colors.DodgerBlue, Colors.White, Colors.Black })
             {
                 Color selected = choice;
                 string name = choice == Colors.OrangeRed ? "红色" : choice == Colors.Gold ? "黄色" : choice == Colors.LimeGreen ? "绿色" : choice == Colors.DodgerBlue ? "蓝色" : choice == Colors.White ? "白色" : "黑色";
-                var button = Ui.CompactIconButton("color", "标注颜色：" + name, delegate
+                var button = MakeButton("color", "标注颜色：" + name, delegate
                 {
-                    CommitText(); color = selected; canvas.DefaultDrawingAttributes.Color = color; refreshColors(); palettePopup.IsOpen = false; canvas.Focus();
+                    CommitText();
+                    if (Tool == AnnotationTool.Marker) markerColor = selected; else color = selected;
+                    canvas.DefaultDrawingAttributes.Color = selected; refreshColors(); palettePopup.IsOpen = false; canvas.Focus();
                 });
                 palette.Children.Add(button);
                 button.Foreground = new SolidColorBrush(choice);
@@ -89,13 +114,13 @@ namespace Snapline
             }
             refreshColors();
             colors.Click += delegate { palettePopup.IsOpen = !palettePopup.IsOpen; };
-            palettePopup.Opened += delegate { colorButtons[color].Focus(); };
+            palettePopup.Opened += delegate { colorButtons[Tool == AnnotationTool.Marker ? markerColor : color].Focus(); };
             palette.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape) { palettePopup.IsOpen = false; colors.Focus(); e.Handled = true; }
             };
-            var widths = Ui.CompactIconButton("width", "标注线宽：3 px（原图像素）", null); Toolbar.Children.Add(widths);
-            var widthMenu = Ui.Menu();
+            var widths = MakeButton("width", "标注线宽：3 px（原图像素）", null); options.Children.Add(widths);
+            var widthMenu = Ui.Menu(compact);
             foreach (double width in new[] { 2.0, 3, 5, 8 })
             {
                 double selected = width;
@@ -103,7 +128,7 @@ namespace Snapline
                 item.Click += delegate
                 {
                     thickness = selected; widths.ToolTip = "标注线宽：" + selected + " px（原图像素）";
-                    canvas.DefaultDrawingAttributes.Width = canvas.DefaultDrawingAttributes.Height = thickness;
+                    UpdatePen();
                 };
                 widthMenu.Items.Add(item);
             }
@@ -122,10 +147,30 @@ namespace Snapline
             canvas.StrokeErased += delegate { Record(); };
             history.Add(Snapshot()); Select(AnnotationTool.Hand);
         }
+        private Button MakeButton(string icon, string tip, Action action)
+        {
+            return captureOptions == null ? Ui.CompactIconButton(icon, tip, action) : CaptureUi.Button(icon, tip, action);
+        }
+        private void Toggle(AnnotationTool tool) { Select(Tool == tool ? AnnotationTool.Hand : tool); }
+        private void UpdatePen()
+        {
+            bool marker = Tool == AnnotationTool.Marker;
+            var attributes = canvas.DefaultDrawingAttributes;
+            attributes.IsHighlighter = marker;
+            attributes.Color = marker ? markerColor : color;
+            attributes.StylusTip = marker ? StylusTip.Rectangle : StylusTip.Ellipse;
+            attributes.Width = marker ? thickness * 2 : thickness;
+            attributes.Height = marker ? thickness * 5 : thickness;
+        }
+        internal void SetBackground(BitmapSource image)
+        {
+            original = image;
+            if (exportBackground != null) exportBackground.ImageSource = image;
+        }
         internal void ResetImage(BitmapSource image)
         {
             DiscardText(); CancelDraft();
-            original = image;
+            SetBackground(image);
             canvas.Strokes.Clear(); canvas.Children.Clear();
             history.Clear(); history.Add(Snapshot()); position = 0;
             RefreshHistory();
@@ -133,15 +178,25 @@ namespace Snapline
         internal void Select(AnnotationTool tool)
         {
             CommitText(); CancelDraft(); Tool = tool;
-            canvas.EditingMode = tool == AnnotationTool.Pen ? InkCanvasEditingMode.Ink : tool == AnnotationTool.Eraser ? InkCanvasEditingMode.EraseByStroke : InkCanvasEditingMode.None;
+            if (captureOptions != null)
+            {
+                if (tool == AnnotationTool.Rectangle || tool == AnnotationTool.Ellipse) shape = tool;
+                if (tool == AnnotationTool.Arrow || tool == AnnotationTool.Line) line = tool;
+                CaptureUi.Select(shapes, tool == shape); CaptureUi.Select(arrows, tool == line);
+                captureOptions.Visibility = tool == AnnotationTool.Hand ? Visibility.Collapsed : Visibility.Visible;
+                UpdatePen(); refreshColors();
+            }
+            canvas.EditingMode = tool == AnnotationTool.Pen || tool == AnnotationTool.Marker ? InkCanvasEditingMode.Ink : tool == AnnotationTool.Eraser ? InkCanvasEditingMode.EraseByStroke : InkCanvasEditingMode.None;
             canvas.Cursor = tool == AnnotationTool.Hand ? Cursors.SizeAll : tool == AnnotationTool.Text ? Cursors.IBeam : Cursors.Cross;
-            foreach (var button in buttons) Ui.Select(button.Value, button.Key == tool);
+            foreach (var button in buttons)
+                if (captureOptions != null) CaptureUi.Select(button.Value, button.Key == tool);
+                else Ui.Select(button.Value, button.Key == tool);
             RefreshHistory();
         }
         private Point Clamp(Point p) { return new Point(Math.Max(0, Math.Min(canvas.Width, p.X)), Math.Max(0, Math.Min(canvas.Height, p.Y))); }
         private void Down(object sender, MouseButtonEventArgs e)
         {
-            if (Tool == AnnotationTool.Pen || Tool == AnnotationTool.Eraser || text != null && text.IsMouseOver) return;
+            if (Tool == AnnotationTool.Pen || Tool == AnnotationTool.Marker || Tool == AnnotationTool.Eraser || text != null && text.IsMouseOver) return;
             Point point = Clamp(e.GetPosition(canvas));
             if (Tool == AnnotationTool.Hand || Tool == AnnotationTool.Text)
             {
@@ -238,8 +293,13 @@ namespace Snapline
         internal BitmapSource Render()
         {
             CancelDraft(); CommitText();
-            if (exportBackground != null && !HasAnnotations)
+            if (!HasAnnotations)
             {
+                // Preview and pin already own their source. A full-desktop selection also
+                // owns exactly the requested pixels. No WPF composition or copy is needed.
+                if (original.IsFrozen && !(original is CroppedBitmap) && original.DpiX == 96 && original.DpiY == 96)
+                    return original;
+                if (exportBackground == null) return Preview.RenderAnnotation(canvas);
                 // Copy just the selection into a fresh buffer so a pin cannot retain the desktop.
                 var copy = new WriteableBitmap(original.PixelWidth, original.PixelHeight, 96, 96, original.Format, original.Palette);
                 var area = new Int32Rect(0, 0, copy.PixelWidth, copy.PixelHeight);
@@ -316,6 +376,7 @@ namespace Snapline
             text = new TextBox { Foreground = new SolidColorBrush(color), Background = Brushes.Transparent, FontSize = size,
                 BorderBrush = Ui.Accent, BorderThickness = new Thickness(1), CaretBrush = Ui.Accent, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
                 MinWidth = minWidth, MaxWidth = canvas.Width - point.X, Padding = new Thickness(2) };
+            InputMethod.SetIsInputMethodEnabled(text, true);
             InkCanvas.SetLeft(text, point.X); InkCanvas.SetTop(text, point.Y); canvas.Children.Add(text);
             text.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
             {

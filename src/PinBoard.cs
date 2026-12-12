@@ -18,14 +18,16 @@ namespace Snapline
         internal bool HasImages { get { return images.Count > 0; } }
         internal IEnumerable<PinnedImageWindow> Images { get { return images; } }
         internal PinBoard(Action<BitmapSource> copyImage, Action<string> copyColor, bool exposeWindows = false) { this.copyImage = copyImage; this.copyColor = copyColor; this.exposeWindows = exposeWindows; }
+        internal PinnedImageWindow ShowExisting(uint sequence)
+        {
+            var existing = images.FirstOrDefault(x => x.ClipboardSequence == sequence);
+            if (existing != null) { existing.Show(); existing.Activate(); return existing; }
+            return lastClosed != null && lastClosed.ClipboardSequence == sequence ? RestoreLast() : null;
+        }
         internal PinnedImageWindow Show(BitmapSource image, uint? sequence = null)
         {
-            if (sequence.HasValue)
-            {
-                var existing = images.FirstOrDefault(x => x.ClipboardSequence == sequence);
-                if (existing != null) { existing.Show(); existing.Activate(); return existing; }
-                if (lastClosed != null && lastClosed.ClipboardSequence == sequence) return RestoreLast();
-            }
+            var existing = sequence.HasValue ? ShowExisting(sequence.Value) : null;
+            if (existing != null) return existing;
             if (images.Count >= 32) throw new NotSupportedException("最多同时保留 32 张贴图，请先关闭不需要的贴图。");
             var window = new PinnedImageWindow(image, copyImage, copyColor) { ClipboardSequence = sequence, ShowInTaskbar = exposeWindows };
             window.RequestClose += Close;

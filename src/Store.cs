@@ -34,12 +34,15 @@ namespace Snapline
         public string Path;
         public BitmapSource Image;
         public string Fingerprint;
+        internal long Length;
         public DateTime Created;
     }
     internal sealed class Store
     {
         internal const int Limit = 60;
-        private const int FirstThumbnailBatch = 12;
+        internal const int CardWidth = 180, CardHeight = 120;
+        private static readonly Lazy<double> DisplayScale = new Lazy<double>(Native.MaxDisplayScale);
+        private const int ThumbnailBatch = 12;
         internal readonly string Root;
         internal readonly string Inbox;
         internal readonly List<Shot> Items = new List<Shot>();
@@ -48,7 +51,16 @@ namespace Snapline
         private ImageWorker worker;
         private Task tail = Task.FromResult(true);
         private bool stopping, historyPending;
-        private sealed class Capture { internal byte[] Bytes; internal string Fingerprint; internal BitmapSource Thumbnail; }
+        private sealed class Capture
+        {
+            internal ArraySegment<byte> Png;
+            internal string Fingerprint;
+            internal BitmapSource Thumbnail;
+            internal void Write(string path)
+            {
+                using (var file = File.Create(path)) file.Write(Png.Array, Png.Offset, Png.Count);
+            }
+        }
         private Capture pendingClipboard;
         internal bool HasPendingClipboard { get { return pendingClipboard != null; } }
         internal bool ThumbnailsPending { get; private set; }
@@ -86,20 +98,59 @@ namespace Snapline
         }
         private List<Shot> LoadShots(bool thumbnails)
         {
+            // The inbox can contain years of files. Retain only the newest 60
+            // directory entries, preserving enumeration order for equal timestamps.
+            var latest = new List<FileInfo>(Limit + 1);
+            foreach (var file in new DirectoryInfo(Inbox).EnumerateFiles("*.png"))
+            {
+                var modified = file.LastWriteTimeUtc;
+                if (latest.Count == Limit && modified <= latest[Limit - 1].LastWriteTimeUtc) continue;
+                int start = 0, end = latest.Count;
+                while (start < end)
+                {
+                    int mid = (start + end) / 2;
+                    if (modified > latest[mid].LastWriteTimeUtc) end = mid;
+                    else start = mid + 1;
+                }
+                latest.Insert(start, file);
+                if (latest.Count > Limit) latest.RemoveAt(Limit);
+            }
             var shots = new List<Shot>();
-            foreach (string file in Directory.GetFiles(Inbox, "*.png").OrderByDescending(File.GetLastWriteTimeUtc).Take(Limit))
+            foreach (var file in latest)
             {
                 try
                 {
-                    BitmapSource image = thumbnails ? ReadImage(file, true) : null;
-                    string fingerprint;
-                    using (var stream = File.OpenRead(file))
-                    using (var hash = SHA256.Create()) fingerprint = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "");
-                    shots.Add(new Shot { Path = file, Image = image, Fingerprint = fingerprint, Created = File.GetLastWriteTime(file) });
+                    // Directory enumeration already provides length and write time. The
+                    // resident path only hashes possible duplicates, never all 60 PNGs.
+                    shots.Add(new Shot { Path = file.FullName, Length = file.Length, Created = file.LastWriteTime,
+                        Image = thumbnails ? ReadImage(file.FullName, true) : null,
+                        Fingerprint = thumbnails ? FileHash(file.FullName) : null });
                 }
                 catch (Exception) { }
             }
             return shots;
+        }
+        private static string FileHash(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            using (var hash = SHA256.Create()) return BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "");
+        }
+        private static string TryFileHash(string path)
+        {
+            try { return FileHash(path); }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+        private async Task<bool> IsDuplicateAsync(Capture capture)
+        {
+            if (historyPending) await ReadHistoryAsync(false);
+            if (Items.Any(s => s.Fingerprint == capture.Fingerprint)) return true;
+            var candidates = Items.Where(s => s.Fingerprint == null && s.Length == capture.Png.Count).ToArray();
+            if (candidates.Length == 0) return false;
+            var hashes = await worker.Run(delegate { return candidates.Select(s => TryFileHash(s.Path)).ToArray(); });
+            for (int i = 0; i < candidates.Length; ++i)
+                if (candidates[i].Fingerprint == null) candidates[i].Fingerprint = hashes[i];
+            return Items.Any(s => s.Fingerprint == capture.Fingerprint);
         }
         private void EnsureWorker()
         {
@@ -137,13 +188,11 @@ namespace Snapline
                 if (!ThumbnailsPending) return true;
                 if (historyPending) await ReadHistoryAsync(false);
                 var missing = Items.Where(shot => shot.Image == null).ToArray();
-                if (missing.Length > FirstThumbnailBatch)
+                for (int offset = 0; offset < missing.Length; offset += ThumbnailBatch)
                 {
-                    await ReadThumbnailsAsync(missing.Take(FirstThumbnailBatch).ToArray());
-                    Notify();
-                    missing = missing.Skip(FirstThumbnailBatch).ToArray();
+                    await ReadThumbnailsAsync(missing.Skip(offset).Take(ThumbnailBatch).ToArray());
+                    if (offset + ThumbnailBatch < missing.Length) Notify();
                 }
-                if (missing.Length > 0) await ReadThumbnailsAsync(missing);
                 ThumbnailsPending = false; Notify(); return true;
             });
         }
@@ -151,11 +200,16 @@ namespace Snapline
         {
             var images = await worker.Run(delegate
             {
-                return shots.Select(shot =>
+                var result = new BitmapSource[shots.Length];
+                // Bound decoder concurrency and return to the queue between batches
+                // so a clipboard snapshot need not wait for 48 more PNGs.
+                var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(3, Environment.ProcessorCount) };
+                Parallel.For(0, shots.Length, options, i =>
                 {
-                    try { return ReadImage(shot.Path, true); }
-                    catch (Exception) { return null; }
-                }).ToArray();
+                    try { result[i] = ReadImage(shots[i].Path, true); }
+                    catch (Exception) { result[i] = null; }
+                });
+                return result;
             });
             for (int i = 0; i < shots.Length; i++)
             {
@@ -164,7 +218,7 @@ namespace Snapline
             }
         }
         internal Task<bool> ImportAsync(string path) { return AddAsync(delegate { return ReadImage(path); }); }
-        internal Task<bool> AddAsync(Func<BitmapSource> read, bool snapshotImmediately = false)
+        internal Task<bool> AddAsync(Func<BitmapSource> read, bool snapshotImmediately = false, Action<string> stored = null)
         {
             // Snapshot a changing clipboard before waiting behind a batch of file imports.
             Task<BitmapSource> snapshot = null;
@@ -186,13 +240,18 @@ namespace Snapline
                 Shot shot;
                 try
                 {
-                    if (historyPending) await ReadHistoryAsync(false);
-                    if (Items.Any(x => x.Fingerprint == capture.Fingerprint)) return false;
+                    if (await IsDuplicateAsync(capture))
+                    {
+                        if (stored != null) stored(Items.First(s => s.Fingerprint == capture.Fingerprint).Path);
+                        return false;
+                    }
                     shot = await PersistAsync(capture);
                 }
                 catch (IOException) { if (snapshotImmediately) pendingClipboard = capture; throw; }
                 catch (UnauthorizedAccessException) { if (snapshotImmediately) pendingClipboard = capture; throw; }
-                Publish(shot); return true;
+                Publish(shot);
+                if (stored != null) stored(shot.Path);
+                return true;
             });
         }
         internal Task<bool> RetryClipboardAsync()
@@ -200,8 +259,7 @@ namespace Snapline
             return Enqueue(async delegate
             {
                 Capture capture = pendingClipboard;
-                if (historyPending) await ReadHistoryAsync(false);
-                if (Items.Any(x => x.Fingerprint == capture.Fingerprint)) { pendingClipboard = null; return false; }
+                if (await IsDuplicateAsync(capture)) { pendingClipboard = null; return false; }
                 Shot shot = await PersistAsync(capture);
                 pendingClipboard = null;
                 Publish(shot); return true;
@@ -213,6 +271,15 @@ namespace Snapline
             stopping = true;
             await tail;
             if (worker != null) { worker.Dispose(); worker = null; }
+        }
+        internal Task<string[]> RecentPathsAsync()
+        {
+            // Replay only needs file names. Don't decode the whole shelf on the first key press.
+            return Enqueue(async delegate
+            {
+                if (historyPending) await ReadHistoryAsync(false);
+                return Items.Select(item => item.Path).ToArray();
+            });
         }
         private async Task<Shot> PersistAsync(Capture capture)
         {
@@ -240,8 +307,9 @@ namespace Snapline
                     var image = new BitmapImage();
                     image.BeginInit(); image.CacheOption = BitmapCacheOption.OnLoad;
                     image.CreateOptions = BitmapCreateOptions.PreservePixelFormat;
-                    if (frame.PixelWidth >= frame.PixelHeight) image.DecodePixelWidth = Math.Min(420, frame.PixelWidth);
-                    else image.DecodePixelHeight = Math.Min(420, frame.PixelHeight);
+                    double scale = ThumbnailScale(frame.PixelWidth, frame.PixelHeight, DisplayScale.Value);
+                    if (frame.PixelWidth >= frame.PixelHeight) image.DecodePixelWidth = Math.Max(1, (int)Math.Round(frame.PixelWidth * scale));
+                    else image.DecodePixelHeight = Math.Max(1, (int)Math.Round(frame.PixelHeight * scale));
                     stream.Position = 0; image.StreamSource = stream; image.EndInit(); image.Freeze();
                     return image;
                 }
@@ -251,18 +319,44 @@ namespace Snapline
         }
         internal static byte[] Encode(BitmapSource image)
         {
+            using (var stream = new MemoryStream()) { EncodeTo(image, stream); return stream.ToArray(); }
+        }
+        private static void EncodeTo(BitmapSource image, Stream stream)
+        {
             var converted = new System.Windows.Media.Imaging.FormatConvertedBitmap(image, System.Windows.Media.PixelFormats.Bgra32, null, 0);
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(converted));
-            using (var stream = new MemoryStream()) { encoder.Save(stream); return stream.ToArray(); }
+            encoder.Save(stream);
+        }
+        internal static ArraySegment<byte> EncodeBuffer(BitmapSource image)
+        {
+            // Keep the encoder buffer and its exact length. A large PNG used to
+            // allocate another complete byte[] before hashing and persisting it.
+            using (var stream = new MemoryStream())
+            {
+                EncodeTo(image, stream);
+                return new ArraySegment<byte>(stream.GetBuffer(), 0, checked((int)stream.Length));
+            }
+        }
+        internal static void SavePng(string path, BitmapSource image)
+        {
+            var png = EncodeBuffer(image);
+            using (var file = File.Create(path)) file.Write(png.Array, png.Offset, png.Count);
         }
         internal static string Hash(byte[] bytes)
         {
             using (var hash = SHA256.Create()) return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "");
         }
+        internal static double ThumbnailScale(int width, int height, double displayScale)
+        {
+            // The card uses DIPs. Keep enough physical pixels for every attached
+            // display, bounded by the old 420 px limit and the original resolution.
+            double fit = Math.Min((double)CardWidth / width, (double)CardHeight / height);
+            return Math.Min(1, Math.Min(displayScale * fit, 420.0 / Math.Max(width, height)));
+        }
         private static BitmapSource Thumbnail(BitmapSource image)
         {
-            double scale = Math.Min(1, 420.0 / Math.Max(image.PixelWidth, image.PixelHeight));
+            double scale = ThumbnailScale(image.PixelWidth, image.PixelHeight, DisplayScale.Value);
             BitmapSource resized = new TransformedBitmap(image, new System.Windows.Media.ScaleTransform(scale, scale));
             if (resized.Format != System.Windows.Media.PixelFormats.Bgra32)
                 resized = new FormatConvertedBitmap(resized, System.Windows.Media.PixelFormats.Bgra32, null, 0);
@@ -277,24 +371,33 @@ namespace Snapline
         internal bool Add(BitmapSource image)
         {
             Capture capture = Prepare(image);
-            if (capture == null || Items.Any(x => x.Fingerprint == capture.Fingerprint)) return false;
+            if (capture == null) return false;
+            if (historyPending) { Items.AddRange(LoadShots(false)); historyPending = false; }
+            foreach (var item in Items)
+            {
+                if (item.Fingerprint == null && item.Length == capture.Png.Count) item.Fingerprint = TryFileHash(item.Path);
+                if (item.Fingerprint == capture.Fingerprint) return false;
+            }
             Publish(Persist(capture)); return true;
         }
         private static Capture Prepare(BitmapSource image)
         {
             if (image == null) return null;
             if ((long)image.PixelWidth * image.PixelHeight > 40000000) throw new NotSupportedException("图片像素过大。");
-            byte[] bytes = Encode(image);
-            return new Capture { Bytes = bytes, Fingerprint = Hash(bytes), Thumbnail = Thumbnail(image) };
+            var png = EncodeBuffer(image);
+            string fingerprint;
+            using (var hash = SHA256.Create())
+                fingerprint = BitConverter.ToString(hash.ComputeHash(png.Array, png.Offset, png.Count)).Replace("-", "");
+            return new Capture { Png = png, Fingerprint = fingerprint, Thumbnail = Thumbnail(image) };
         }
         private Shot Persist(Capture capture)
         {
             string name = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".png";
             string destination = System.IO.Path.Combine(Inbox, name);
             string temp = destination + ".tmp";
-            try { File.WriteAllBytes(temp, capture.Bytes); File.Move(temp, destination); }
+            try { capture.Write(temp); File.Move(temp, destination); }
             finally { if (File.Exists(temp)) File.Delete(temp); }
-            return new Shot { Path = destination, Image = capture.Thumbnail, Fingerprint = capture.Fingerprint, Created = DateTime.Now };
+            return new Shot { Path = destination, Length = capture.Png.Count, Image = capture.Thumbnail, Fingerprint = capture.Fingerprint, Created = DateTime.Now };
         }
         private void Publish(Shot shot)
         {
@@ -321,7 +424,7 @@ namespace Snapline
             if (!Items.Contains(shot) || !Owns(shot.Path)) return;
             Capture capture = Prepare(edited);
             string temp = shot.Path + ".edit";
-            File.WriteAllBytes(temp, capture.Bytes);
+            capture.Write(temp);
             File.Replace(temp, shot.Path, null);
             PublishReplacement(shot, capture);
         }
@@ -337,7 +440,7 @@ namespace Snapline
                     Capture capture = await worker.Run(delegate
                     {
                         Capture prepared = Prepare(edited);
-                        File.WriteAllBytes(temp, prepared.Bytes);
+                        prepared.Write(temp);
                         return prepared;
                     });
                     if (!Items.Contains(shot)) throw new IOException("截图已离开晾衣绳。");
@@ -351,6 +454,7 @@ namespace Snapline
         private void PublishReplacement(Shot shot, Capture capture)
         {
             shot.Image = capture.Thumbnail;
+            shot.Length = capture.Png.Count;
             shot.Fingerprint = capture.Fingerprint;
             Notify();
         }

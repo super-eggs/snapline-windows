@@ -518,7 +518,8 @@ namespace Snapline
                         Check(!saver.IsEnabled, "preview blocks repeat clicks while the edited copy saves");
                         CollectionTests.Wait(saved.Task);
                         var savedImage = Store.ReadImage(deletedShot.Path);
-                        Check(savedImage.PixelWidth == 640 && savedImage.PixelHeight == 1000 && deletedShot.Image.PixelHeight == 420,
+                        Check(savedImage.PixelWidth == 640 && savedImage.PixelHeight == 1000
+                            && deletedShot.Image.PixelHeight == Math.Round(1000 * Store.ThumbnailScale(640, 1000, Native.MaxDisplayScale())),
                             "preview save persists the rotated copy and updates its shelf thumbnail before closing");
                     }
                     finally { saver.Close(); }

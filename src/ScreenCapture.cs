@@ -16,7 +16,7 @@ namespace Snapline
         internal CaptureTarget(IntPtr handle, Rect bounds) { Handle = handle; Bounds = bounds; }
     }
 
-    internal sealed class ScreenCapture
+    internal sealed partial class ScreenCapture
     {
         private const uint SourceCopy = 0x00CC0020;
         internal BitmapSource Image;
@@ -38,11 +38,12 @@ namespace Snapline
                 if (!region.IsEmpty && region.Width > 1 && region.Height > 1) capture.Windows.Add(new CaptureTarget(hwnd, region));
                 return true;
             }, IntPtr.Zero);
-            capture.Image = CapturePixels(bounds);
+            capture.Image = CapturePixels(bounds, capture);
             return capture;
         }
-        internal static BitmapSource CapturePixels(System.Drawing.Rectangle bounds)
+        internal static BitmapSource CapturePixels(System.Drawing.Rectangle bounds, ScreenCapture capture = null)
         {
+            if (capture != null && capture.Bounds != bounds) throw new ArgumentException("光标和截图的桌面范围不一致。");
             int stride = checked(bounds.Width * 4);
             int size = checked(stride * bounds.Height);
             var header = new BitmapInfoHeader
@@ -68,6 +69,7 @@ namespace Snapline
                 // BI_RGB's fourth byte is unused. WPF copies the opaque BGR pixels before the DIB is released.
                 var image = BitmapSource.Create(bounds.Width, bounds.Height, 96, 96, PixelFormats.Bgr32, null, pixels, size, stride);
                 image.Freeze();
+                if (capture != null) capture.CaptureCursor(target, pixels, stride);
                 return image;
             }
             finally

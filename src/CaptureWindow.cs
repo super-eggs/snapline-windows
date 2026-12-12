@@ -12,7 +12,7 @@ using System.Windows.Threading;
 
 namespace Snapline
 {
-    internal sealed class CaptureWindow : Window
+    internal sealed partial class CaptureWindow : Window
     {
         private ScreenCapture screen;
         private readonly Canvas stage;
@@ -29,18 +29,23 @@ namespace Snapline
         private InkCanvas ink;
         private AnnotationTools annotations;
         private readonly WrapPanel annotationHost = new WrapPanel();
+        private readonly WrapPanel annotationOptions = new WrapPanel();
+        private readonly WrapPanel options = new WrapPanel { Visibility = Visibility.Collapsed };
         private readonly Func<BitmapSource, Task<bool>> saveAndCopy;
         private readonly Action<string> copyColor;
         private readonly Action<BitmapSource> pinImage;
         private readonly PixelLens lens = new PixelLens { Visibility = Visibility.Collapsed };
         private Point pointer;
         private bool pickingColor;
-        private readonly DispatcherTimer hoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+        private readonly DispatcherTimer hoverTimer = new DispatcherTimer(DispatcherPriority.Input);
+        private readonly System.Diagnostics.Stopwatch hoverClock = new System.Diagnostics.Stopwatch();
+        internal ControlLookup LookupControls = ControlDetector.Find;
         private CaptureTarget hoverTarget;
         private List<Rect> hoverCandidates = new List<Rect>();
-        private Point hoverPoint;
-        private int hoverLevel, hoverVersion;
-        private bool detecting, closed;
+        private Point hoverPoint, lookupPoint;
+        private volatile int hoverVersion;
+        private int hoverLevel, activeLookups;
+        private bool hoverQueued, detecting, hoverComplete, closed;
         internal PixelLens Lens { get { return lens; } }
         internal Rect Hover { get { return hover; } }
         internal int HoverLevels { get { return hoverCandidates.Count; } }
@@ -51,37 +56,52 @@ namespace Snapline
         private readonly System.Windows.Shapes.Rectangle[] handles = new System.Windows.Shapes.Rectangle[8];
         internal Rect Selection { get { return selection; } }
         internal AnnotationTools Annotations { get { return annotations; } }
-        internal CaptureWindow(ScreenCapture screen, Func<BitmapSource, Task<bool>> saveAndCopy, Action<string> copyColor = null, Action<BitmapSource> pinImage = null)
+        internal CaptureWindow(ScreenCapture screen, Func<BitmapSource, Task<bool>> saveAndCopy, Action<string> copyColor = null, Action<BitmapSource> pinImage = null, CaptureHistory history = null)
         {
+            this.history = history ?? new CaptureHistory();
             this.screen = screen; this.saveAndCopy = saveAndCopy;
             this.copyColor = copyColor; this.pinImage = pinImage;
             Title = "Snapline 截图"; Icon = AppIcon.WindowImage();
+            // Punctuation is a shortcut outside a text annotation, even with an IME active.
+            InputMethod.SetIsInputMethodEnabled(this, false);
             WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; ShowInTaskbar = false;
-            Topmost = true; Background = Brushes.Black; FontFamily = Ui.Font; Ui.StyleToolTips(this, false);
+            Topmost = true; Background = Brushes.Black; FontFamily = Ui.Font; Ui.StyleToolTips(this, true);
             Left = screen.Bounds.Left; Top = screen.Bounds.Top; Width = screen.Bounds.Width; Height = screen.Bounds.Height;
             stage = new Canvas { Width = screen.Image.PixelWidth, Height = screen.Image.PixelHeight, ClipToBounds = true, Background = Brushes.Black };
             var desktop = new Image { Source = screen.Image, Width = stage.Width, Height = stage.Height, Stretch = Stretch.Fill, IsHitTestVisible = false };
             RenderOptions.SetBitmapScalingMode(desktop, BitmapScalingMode.NearestNeighbor);
             stage.Children.Add(desktop);
+            stage.Children.Add(cursorLayer);
             mask = new CaptureMask(screen.Image.PixelWidth, screen.Image.PixelHeight);
             stage.Children.Add(mask);
             stage.Children.Add(selectionLayer);
             for (int i = 0; i < outline.Length; i++)
             {
-                outline[i] = new System.Windows.Shapes.Rectangle { Fill = Ui.Accent, IsHitTestVisible = false };
+                outline[i] = new System.Windows.Shapes.Rectangle { Fill = CaptureUi.Blue, IsHitTestVisible = false };
                 stage.Children.Add(outline[i]);
             }
             for (int i = 0; i < handles.Length; i++)
             {
-                handles[i] = new System.Windows.Shapes.Rectangle { Width = 7, Height = 7, Fill = Brushes.White, Stroke = Ui.Accent, StrokeThickness = 1, IsHitTestVisible = false };
+                handles[i] = new System.Windows.Shapes.Rectangle { Width = 7, Height = 7, Fill = Brushes.White, Stroke = CaptureUi.Blue, StrokeThickness = 1, IsHitTestVisible = false };
                 stage.Children.Add(handles[i]);
             }
-            hint = new TextBlock { Foreground = Ui.Text, Background = Ui.Surface, Padding = new Thickness(10, 6, 10, 6), FontSize = 12, TextWrapping = TextWrapping.Wrap, IsHitTestVisible = false };
+            cursorToggle = CaptureUi.CommandButton("显示捕获的鼠标指针", "切换截屏瞬间的指针（反引号 / Shift+1 / Ctrl+M）", ToggleCursor);
+            shortcuts = new CaptureUi.ShortcutHelp(cursorToggle, delegate { Replay(1); }, delegate { Replay(-1); });
+            stage.Children.Add(shortcuts);
+            hint = new TextBlock { Foreground = Brushes.White, Background = new SolidColorBrush(Color.FromArgb(194, 25, 25, 25)), Padding = new Thickness(6, 3, 6, 3), FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxWidth = Math.Max(1, stage.Width - 8), IsHitTestVisible = false };
             stage.Children.Add(hint);
             var tools = new WrapPanel(); tools.Children.Add(annotationHost);
-            annotationHost.AddHandler(Button.ClickEvent, new RoutedEventHandler(delegate { EndTextSelection(); SetColorPicking(false); }));
-            var actions = new WrapPanel(); actions.Children.Add(Ui.CompactDivider());
-            colorPickerButton = AddAction(actions, "picker", "取色器：点击选区或按 C 复制原图颜色，Esc 退出取色", ToggleColorPicker);
+            RoutedEventHandler toolClicked = delegate
+            {
+                EndTextSelection(); SetColorPicking(false); Redraw();
+            };
+            annotationHost.AddHandler(Button.ClickEvent, toolClicked);
+            annotationOptions.AddHandler(Button.ClickEvent, toolClicked);
+            var actions = new WrapPanel(); actions.Children.Add(CaptureUi.Divider());
+            options.Children.Add(annotationOptions);
+            options.Children.Add(CaptureUi.Divider());
+            colorPickerButton = AddAction(options, "picker", "取色器：点击选区或按 C 复制原图颜色，Esc 退出取色", ToggleColorPicker);
+            AddAction(options, "reselect", "重新框选（右键）", Reset);
             colorPickerButton.IsEnabled = false;
             if (Recognition.Included)
             {
@@ -89,14 +109,16 @@ namespace Snapline
                 ocrCopyButton = AddAction(actions, "ocrCopy", "复制选中的文字（Ctrl+C）", delegate { if (imageText != null) imageText.CopySelection(); }, true);
                 ocrCopyButton.Visibility = Visibility.Collapsed;
             }
-            AddAction(actions, "reselect", "重新框选：重新选择截图区域", Reset);
-            AddAction(actions, "save", "另存为 PNG（Ctrl+S）", SaveAs);
+            AddAction(actions, "close", "取消截图（Esc）", Close);
             if (pinImage != null) AddAction(actions, "pin", "贴到屏幕（Ctrl+T）", PinSelection);
-            AddAction(actions, "close", "取消截图（Esc / 右键）", Close);
-            AddAction(actions, "check", "完成：复制并收集（Enter / Ctrl+C / 双击选区）", Finish, true);
+            AddAction(actions, "save", "另存为 PNG（Ctrl+S）", SaveAs);
+            AddAction(actions, "check", "复制并收集（Enter / Ctrl+C / 双击选区）", Finish);
             tools.Children.Add(actions);
-            toolbar = new Border { Child = tools, Background = Ui.Surface, BorderBrush = Ui.Edge, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(4), Effect = Ui.Shadow(2, 8, .18), Visibility = Visibility.Collapsed };
+            var rows = new StackPanel(); rows.Children.Add(tools); rows.Children.Add(options);
+            toolbar = new Border { Tag = "capture-toolbar", Child = rows, Background = CaptureUi.Paper, BorderBrush = CaptureUi.Blue, BorderThickness = new Thickness(1),
+                SnapsToDevicePixels = true, Visibility = Visibility.Collapsed };
             stage.Children.Add(toolbar); stage.Children.Add(lens); Content = stage;
+            SetupFeedback();
             SourceInitialized += delegate
             {
                 HwndSource.FromHwnd(new WindowInteropHelper(this).Handle).AddHook(Hook); Position();
@@ -121,20 +143,27 @@ namespace Snapline
             stage.LostMouseCapture += delegate { if (dragging) { dragging = false; if (selected) SetSelection(before); else Reset(); } };
             stage.PreviewMouseRightButtonDown += delegate(object sender, MouseButtonEventArgs e)
             {
-                if (imageText != null) EndTextSelection();
+                if (toolbar.IsMouseOver && annotations != null)
+                {
+                    annotationOptions.Visibility = annotationOptions.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+                    Redraw();
+                }
+                else if (imageText != null) EndTextSelection();
                 else if (pickingColor) SetColorPicking(false);
                 else if (annotations != null && annotations.IsTextEditing) annotations.DiscardText();
+                else if (selected && annotations.Tool != AnnotationTool.Hand) { annotations.Select(AnnotationTool.Hand); Redraw(); }
                 else if (selected) Reset(); else Close(); e.Handled = true;
             };
             PreviewKeyDown += KeyDownCapture;
             Deactivated += delegate { SetColorPicking(false); };
-            hoverTimer.Tick += DetectHover;
+            hoverTimer.Tick += delegate { DetectHover(); };
             Closed += delegate
             {
-                closed = true; hoverVersion++; hoverTimer.Stop(); EndTextSelection(); SetColorPicking(false);
+                closed = true; feedbackTimer.Stop(); CancelHover(); EndTextSelection(); SetColorPicking(false);
                 bool largeCapture = (long)this.screen.Image.PixelWidth * this.screen.Image.PixelHeight >= 1280 * 720;
                 desktop.Source = null;
-                selectionLayer.Children.Clear(); annotationHost.Children.Clear();
+                selectionLayer.Children.Clear(); annotationHost.Children.Clear(); annotationOptions.Children.Clear();
+                cursorLayer.Source = null; replayImage = null;
                 ink = null; annotations = null; this.screen = null;
                 // The released WPF bitmaps mostly hold native memory, so the managed heap can stay small
                 // even after several large captures. Reclaim them off the interaction path.
@@ -148,9 +177,8 @@ namespace Snapline
         }
         private static Button AddAction(Panel panel, string icon, string tip, Action action, bool primary = false)
         {
-            var button = Ui.CompactIconButton(icon, tip, action); panel.Children.Add(button);
-            if (primary) Ui.Select(button, true);
-            else button.Background = button.BorderBrush = Brushes.Transparent;
+            var button = CaptureUi.Button(icon, tip, action); panel.Children.Add(button);
+            if (primary) CaptureUi.Select(button, true);
             return button;
         }
         private void ToggleColorPicker()
@@ -165,10 +193,10 @@ namespace Snapline
             if (enabled)
             {
                 annotations.Select(AnnotationTool.Hand);
-                lens.SetImage(screen.Image);
+                lens.SetImage(replayImage ?? screen.Image);
             }
             else { lens.Visibility = Visibility.Collapsed; lens.Clear(); }
-            pickingColor = enabled; Ui.Select(colorPickerButton, enabled);
+            pickingColor = enabled; CaptureUi.Select(colorPickerButton, enabled);
             if (!closed) Redraw();
             UpdateLens(pointer);
         }
@@ -191,6 +219,8 @@ namespace Snapline
             stage.LayoutTransform = new ScaleTransform(1 / dpi.M11, 1 / dpi.M22);
             toolbar.LayoutTransform = new ScaleTransform(dpi.M11, dpi.M22);
             hint.LayoutTransform = new ScaleTransform(dpi.M11, dpi.M22);
+            helpScale = dpi.M11; placedMonitor = Rect.Empty;
+            feedback.LayoutTransform = navigation.LayoutTransform = new ScaleTransform(dpi.M11, dpi.M22);
             lens.LayoutTransform = new ScaleTransform(dpi.M11, dpi.M22); UpdateLens(pointer);
             Native.SetWindowPos(new WindowInteropHelper(this).Handle, new IntPtr(-1), screen.Bounds.Left, screen.Bounds.Top, screen.Bounds.Width, screen.Bounds.Height, 0x0010);
         }
@@ -202,51 +232,125 @@ namespace Snapline
             for (int i = 0; i < points.Length; i++) if ((points[i] - point).Length < 9) return i + 1;
             return selection.Contains(point) ? 9 : 0;
         }
+        internal void PrepareHover()
+        {
+            // Overlap the initial lookup with creating and laying out the overlay.
+            // Loaded checks the cursor again in case it moved in the meantime.
+            Native.Point cursor;
+            if (!Native.GetCursorPos(out cursor)) return;
+            UpdateHover(Clamp(new Point(cursor.X - screen.Bounds.Left, cursor.Y - screen.Bounds.Top)));
+            if (hoverQueued) DetectHover();
+        }
         internal void UpdateHover(Point point)
         {
             if (selected || dragging || closed) return;
-            if (hoverCandidates.Count > 0 && (point == hoverPoint || hoverCandidates.Count > 1 && hoverCandidates[0].Contains(point)))
+            if (hoverCandidates.Count > 0 && point == hoverPoint) return;
+            hoverPoint = point;
+            CaptureTarget target = null;
+            foreach (CaptureTarget window in screen.Windows) if (window.Bounds.Contains(point)) { target = window; break; }
+            bool sameWindow = target == hoverTarget;
+            bool inside = sameWindow && hoverCandidates.Count > 1 && hoverCandidates[0].Contains(point);
+            // Keep a nearby in-flight hit alive through small mouse movements. Only a
+            // rectangle containing the latest pointer can be displayed.
+            if (detecting && sameWindow && (inside || hoverCandidates.Count == 1) &&
+                (point - lookupPoint).LengthSquared <= 36) return;
+            if (detecting) { hoverVersion++; detecting = false; }
+            hoverTarget = target;
+            if (!inside)
             {
-                hoverPoint = point; return;
+                if (!sameWindow || hoverCandidates.Count != 1 || hoverComplete) hoverLevel = 0;
+                hoverComplete = windowOnly || target == null || target.Handle == IntPtr.Zero;
+                Rect next = target == null ? new Rect(0, 0, stage.Width, stage.Height) : target.Bounds;
+                if (hover != next || hoverCandidates.Count != 1)
+                {
+                    hover = next;
+                    hoverCandidates = new List<Rect> { next };
+                    Redraw();
+                }
             }
-            hoverPoint = point; hoverVersion++; hoverLevel = 0; hoverTarget = null;
-            hoverTimer.Stop();
-            foreach (CaptureTarget window in screen.Windows) if (window.Bounds.Contains(point)) { hoverTarget = window; break; }
-            Rect next = hoverTarget == null ? new Rect(0, 0, stage.Width, stage.Height) : hoverTarget.Bounds;
-            bool redraw = hover != next || hoverCandidates.Count != 1;
-            hover = next;
-            hoverCandidates = new List<Rect> { hover };
-            if (hoverTarget != null && hoverTarget.Handle != IntPtr.Zero) hoverTimer.Start();
-            if (redraw) Redraw();
+            if (windowOnly || target == null || target.Handle == IntPtr.Zero) { CancelHover(); return; }
+            hoverQueued = true;
+            // An outstanding check inside a known container must not delay a new control.
+            if (!inside && hoverTimer.IsEnabled && hoverTimer.Interval.TotalMilliseconds > 16) hoverTimer.Stop();
+            ScheduleHover();
         }
-        private async void DetectHover(object sender, EventArgs e)
+        private void CancelHover()
         {
-            if (detecting) return;
+            hoverVersion++;
+            hoverQueued = detecting = false;
             hoverTimer.Stop();
-            if (selected || dragging || closed || hoverTarget == null) return;
-            int version = hoverVersion;
-            CaptureTarget target = hoverTarget; Point point = hoverPoint;
+        }
+        private void ScheduleHover()
+        {
+            // A blocked MSAA call cannot be interrupted. Keep one spare worker for
+            // a new target and only one queued position, even on a high-rate mouse.
+            if (!hoverQueued || activeLookups >= 2 || hoverTimer.IsEnabled) return;
+            int interval = hoverCandidates.Count > 1 ? 40 : 16;
+            hoverTimer.Interval = TimeSpan.FromMilliseconds(hoverClock.IsRunning ?
+                Math.Max(0, interval - hoverClock.ElapsedMilliseconds) : 0);
+            hoverTimer.Start();
+        }
+        private async void DetectHover()
+        {
+            hoverTimer.Stop();
+            if (!hoverQueued || selected || dragging || closed) return;
+            hoverQueued = false;
+            int version = ++hoverVersion;
+            CaptureTarget target = hoverTarget; Point point = lookupPoint = hoverPoint;
             var bounds = screen.Bounds;
-            detecting = true;
+            Rect known = hoverComplete && hoverCandidates.Count > 1 ? hoverCandidates[0] : Rect.Empty;
+            detecting = true; activeLookups++; hoverClock.Restart();
             try
             {
-                List<Rect> candidates = await Task.Run(delegate { return ControlDetector.Find(target, point, bounds); });
-                if (closed || selected || dragging || version != hoverVersion) return;
-                // Keep an explicit parent choice if the user scrolled before the lookup completed.
-                hoverLevel = hoverLevel > 0 ? candidates.Count - 1 : 0;
-                hoverCandidates = candidates; hover = candidates[hoverLevel]; Redraw();
+                Func<Rect, bool> needParents = delegate(Rect leaf)
+                {
+                    // Rechecking inside a container only needs a parent walk if the
+                    // leaf changed. The captured desktop and known hierarchy are fixed.
+                    if (version != hoverVersion || leaf == known) return false;
+                    Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(delegate
+                    {
+                        if (version != hoverVersion || !detecting || !leaf.Contains(hoverPoint)) return;
+                        if (hoverCandidates.Count > 1 && hoverCandidates[0] == leaf) return;
+                        ApplyHover(new List<Rect> { leaf, target.Bounds }, false);
+                    }));
+                    return true;
+                };
+                var candidates = await Task.Run(delegate
+                {
+                    return LookupControls(target, point, bounds, needParents, delegate { return version != hoverVersion; });
+                });
+                if (version != hoverVersion) return;
+                detecting = false;
+                if (point != hoverPoint) hoverQueued = true;
+                if (candidates != null && candidates[0].Contains(hoverPoint)) ApplyHover(candidates, true);
             }
-            finally { detecting = false; }
+            finally
+            {
+                activeLookups--;
+                ScheduleHover();
+            }
+        }
+        private void ApplyHover(List<Rect> candidates, bool complete)
+        {
+            if (hoverCandidates.Count > 1 && hoverCandidates[0] != candidates[0]) hoverLevel = 0;
+            hoverComplete = complete;
+            int index = Math.Min(hoverLevel, candidates.Count - 1);
+            if (complete) hoverLevel = index;
+            bool redraw = hover != candidates[index] || hoverCandidates.Count != candidates.Count;
+            hoverCandidates = candidates; hover = candidates[index];
+            if (redraw) Redraw();
         }
         internal void ChangeHoverLevel(int direction)
         {
             if (selected || dragging || hoverCandidates.Count == 0) return;
-            if (detecting || hoverTimer.IsEnabled) hoverLevel = direction > 0 ? 1 : 0;
-            else hoverLevel = Math.Max(0, Math.Min(hoverCandidates.Count - 1, hoverLevel + direction));
+            int max = hoverComplete ? hoverCandidates.Count - 1 : 32;
+            hoverLevel = Math.Max(0, Math.Min(max, hoverLevel + direction));
             hover = hoverCandidates[Math.Min(hoverLevel, hoverCandidates.Count - 1)]; Redraw();
         }
         private void Down(object sender, MouseButtonEventArgs e)
         {
+            if (navigation.IsMouseOver || IsCommandButton(e.OriginalSource as DependencyObject)) return;
+            replayVersion++;
             if (finishing || toolbar.IsMouseOver || annotations != null && annotations.IsTextEditing) return;
             Point point = Clamp(e.GetPosition(stage));
             if (imageText != null)
@@ -259,13 +363,14 @@ namespace Snapline
                 if (selection.Contains(point)) { UpdateLens(point); CopyPickedColor(); }
                 e.Handled = true; return;
             }
+            DismissFeedback();
             if (!selected) UpdateHover(point);
             if (selected && selection.Contains(point) && (annotations.Tool != AnnotationTool.Hand || annotations.HasTextAt(e.GetPosition(ink)))) return;
             if (selected && e.ClickCount == 2 && selection.Contains(point)) { Finish(); e.Handled = true; return; }
             hit = Hit(point);
-            if (selected && annotations.HasAnnotations) return;
+            if (selected && (annotations.HasAnnotations || replayImage != null)) return;
             if (selected && hit == 0) { Reset(); }
-            hoverVersion++; hoverTimer.Stop();
+            CancelHover();
             origin = point; before = selection; dragging = stage.CaptureMouse();
             toolbar.Visibility = Visibility.Collapsed; e.Handled = true;
         }
@@ -311,10 +416,12 @@ namespace Snapline
         internal void UpdateLens(Point point)
         {
             pointer = point;
+            UpdateHelp();
             lens.Visibility = pickingColor && selected && !dragging && selection.Contains(point) && !toolbar.IsMouseOver
                 && !annotations.IsTextEditing ? Visibility.Visible : Visibility.Collapsed;
             if (lens.Visibility != Visibility.Visible) return;
-            lens.Sample(point);
+            lens.Sample(replayImage == null ? point : new Point((point.X - selection.Left) * replayImage.PixelWidth / selection.Width,
+                (point.Y - selection.Top) * replayImage.PixelHeight / selection.Height));
             lens.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             var monitor = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(screen.Bounds.Left + (int)point.X, screen.Bounds.Top + (int)point.Y)).Bounds;
             double left = Math.Max(0, monitor.Left - screen.Bounds.Left), top = Math.Max(0, monitor.Top - screen.Bounds.Top);
@@ -323,29 +430,41 @@ namespace Snapline
             double x = point.X + 24, y = point.Y + 24;
             if (x + lens.DesiredSize.Width > right) x = point.X - lens.DesiredSize.Width - 24;
             if (y + lens.DesiredSize.Height > bottom) y = point.Y - lens.DesiredSize.Height - 24;
-            Canvas.SetLeft(lens, Math.Max(left, Math.Min(right - lens.DesiredSize.Width, x)));
-            Canvas.SetTop(lens, Math.Max(top, Math.Min(bottom - lens.DesiredSize.Height, y)));
+            Place(lens, Math.Max(left, Math.Min(right - lens.DesiredSize.Width, x)),
+                Math.Max(top, Math.Min(bottom - lens.DesiredSize.Height, y)));
         }
         internal void SetSelection(Rect value)
         {
+            replayVersion++;
             EndTextSelection();
             SetColorPicking(false);
-            hoverVersion++; hoverTimer.Stop();
+            CancelHover();
             var rect = ScreenCapture.PixelRect(value, screen.Image.PixelWidth, screen.Image.PixelHeight);
             if (rect.Width < 1 || rect.Height < 1) { Reset(); return; }
             if ((long)rect.Width * rect.Height > 40000000) { MessageBox.Show(this, "选区超过 4000 万像素，请缩小选区。", "Snapline 截图"); Reset(); return; }
-            bool rebuild = ink == null || selection.Width != rect.Width || selection.Height != rect.Height || !annotations.HasAnnotations;
+            bool reset = ink == null || ink.Width != rect.Width || ink.Height != rect.Height || !annotations.HasAnnotations;
             selection = new Rect(rect.X, rect.Y, rect.Width, rect.Height); selected = true;
             colorPickerButton.IsEnabled = true;
-            if (rebuild)
+            if (reset)
             {
-                var crop = new CroppedBitmap(screen.Image, rect); crop.Freeze();
-                ink = new InkCanvas { Width = rect.Width, Height = rect.Height, Background = Brushes.Transparent };
-                RenderOptions.SetBitmapScalingMode(ink, BitmapScalingMode.NearestNeighbor);
-                annotations = new AnnotationTools(ink, crop, new ImageBrush(crop) { Stretch = Stretch.Fill });
-                annotations.Changed += Redraw;
-                selectionLayer.Children.Clear(); selectionLayer.Children.Add(ink);
-                annotationHost.Children.Clear(); annotationHost.Children.Add(annotations.Toolbar);
+                BitmapSource crop = replayImage ?? screen.Crop(rect, includeCursor);
+                if (ink == null)
+                {
+                    ink = new InkCanvas { Background = Brushes.Transparent };
+                    RenderOptions.SetBitmapScalingMode(ink, BitmapScalingMode.NearestNeighbor);
+                    annotations = new AnnotationTools(ink, crop, new ImageBrush(crop) { Stretch = Stretch.Fill }, annotationOptions);
+                    annotations.Changed += Redraw;
+                    selectionLayer.Children.Add(ink);
+                    annotationHost.Children.Add(annotations.Toolbar);
+                }
+                else
+                {
+                    // Keep the live controls and their templates across arrow-key nudges.
+                    annotations.ResetImage(crop);
+                    if (annotations.Tool != AnnotationTool.Hand) annotations.Select(AnnotationTool.Hand);
+                }
+                ink.Width = crop.PixelWidth; ink.Height = crop.PixelHeight;
+                if (replayImage != null) ink.LayoutTransform = ReplayScale();
             }
             Redraw();
             UpdateLens(pointer);
@@ -354,6 +473,15 @@ namespace Snapline
         {
             double l = selection.Left, r = selection.Right, t = selection.Top, b = selection.Bottom, x = (l + r) / 2, y = (t + b) / 2;
             return new[] { new Point(l, t), new Point(x, t), new Point(r, t), new Point(r, y), new Point(r, b), new Point(x, b), new Point(l, b), new Point(l, y) };
+        }
+        private void UpdateInkLayer()
+        {
+            // Even translating an invisible InkCanvas can dirty the entire selection
+            // in software rendering. The stage handles all unmarked hand-tool drags.
+            if (ink == null || dragging) return;
+            bool editing = annotations.Tool != AnnotationTool.Hand || annotations.HasAnnotations;
+            ink.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
+            if (editing) Place(ink, selection.Left, selection.Top);
         }
         private void Redraw()
         {
@@ -373,40 +501,63 @@ namespace Snapline
                     SetOutlineEdge(outline[3], Math.Max(shown.Left, shown.Right - 1), shown.Top, 1, shown.Height);
                 }
             }
-            bool showHandles = selected && imageText == null && !pickingColor && !annotations.HasAnnotations;
+            bool showHandles = selected && imageText == null && !pickingColor && !annotations.HasAnnotations && replayImage == null;
             Point[] handlePoints = showHandles ? HandlePoints() : null;
             for (int i = 0; i < handles.Length; i++)
             {
                 handles[i].Visibility = showHandles ? Visibility.Visible : Visibility.Collapsed;
-                if (showHandles) { Point p = handlePoints[i]; Canvas.SetLeft(handles[i], p.X - 3); Canvas.SetTop(handles[i], p.Y - 3); }
+                if (showHandles) Place(handles[i], handlePoints[i].X - 3, handlePoints[i].Y - 3);
             }
-            if (ink != null) { Canvas.SetLeft(ink, selection.Left); Canvas.SetTop(ink, selection.Top); }
-            if (imageText != null) { Canvas.SetLeft(imageText, selection.Left); Canvas.SetTop(imageText, selection.Top); }
+            UpdateInkLayer();
+            if (imageText != null) Place(imageText, selection.Left, selection.Top);
             selectionLayer.Visibility = dragging ? Visibility.Collapsed : Visibility.Visible;
-            string hoverHint = hoverCandidates.Count > 1 ? string.Format("层级 {0}/{1} · 滚轮或 1/2 切换 · 单击选择 · 拖动框选", hoverLevel + 1, hoverCandidates.Count) : "单击选择窗口 · 滚轮或 1/2 切换层级 · 拖动框选";
-            hint.Text = pickingColor ? "点击选区或按 C 复制颜色 · Shift 切换 HEX/RGB · Esc 退出取色器" : shown.IsEmpty ? "悬停识别控件 · 拖动框选 · Esc 取消" : string.Format("{0:0} × {1:0} px   {2}", shown.Width, shown.Height, selected ? annotations.HasAnnotations ? "选区已锁定 · 撤销全部标注可调整 · Enter 完成" : "拖动调整 · Shift 等比例标注 · Enter 完成 · Esc 取消" : hoverHint);
+            string detail = selected ? replayImage != null ? "回放" : ""
+                : windowOnly ? "窗口" : hoverCandidates.Count > 1 ? string.Format("层级 {0}/{1} · 滚轮切换", Math.Min(hoverLevel + 1, hoverCandidates.Count), hoverCandidates.Count) : "";
+            hint.Text = pickingColor ? "点击或 C 复制颜色 · Shift 切换格式 · Esc 退出取色器" : shown.IsEmpty ? "" :
+                string.Format("{0:0} × {1:0} px", shown.Width, shown.Height) + (detail.Length == 0 ? "" : "   " + detail);
+            if (includeCursor && replayImage == null && !shown.IsEmpty && !pickingColor)
+                hint.Text += selected && !shown.IntersectsWith(CursorArea) ? "   指针在选区外" : "   已显示指针";
             if (imageText != null) hint.Text = imageText.Status;
             else if (ocrNotice != null) hint.Text = ocrNotice;
-            hint.Measure(new Size(Math.Max(1, stage.Width - 8), double.PositiveInfinity));
-            Canvas.SetLeft(hint, Math.Max(4, Math.Min(stage.Width - hint.DesiredSize.Width - 4, shown.IsEmpty ? 20 : shown.Left)));
+            hint.Visibility = hint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            // Canvas measures its children unconstrained. Match that constraint so
+            // a positional adjustment reuses text and toolbar layout.
+            hint.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double hintLeft = Math.Max(4, Math.Min(stage.Width - hint.DesiredSize.Width - 4, shown.IsEmpty ? 20 : shown.Left));
             double hintTop = shown.IsEmpty ? 20 : shown.Top >= hint.DesiredSize.Height + 8 ? shown.Top - hint.DesiredSize.Height - 8 : shown.Bottom + 8;
-            Canvas.SetTop(hint, Math.Max(4, Math.Min(stage.Height - hint.DesiredSize.Height - 4, hintTop)));
+            if (hintTop + hint.DesiredSize.Height > stage.Height - 4) hintTop = Math.Max(4, shown.Top + 6);
+            hintTop = Math.Max(4, Math.Min(stage.Height - hint.DesiredSize.Height - 4, hintTop));
+            Place(hint, hintLeft, hintTop);
             if (selected && !dragging)
             {
                 var monitor = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(screen.Bounds.Left + (int)selection.Right - 1, screen.Bounds.Top + (int)selection.Bottom - 1)).Bounds;
                 var area = new Rect(monitor.Left - screen.Bounds.Left, monitor.Top - screen.Bounds.Top, monitor.Width, monitor.Height);
                 area.Intersect(new Rect(0, 0, stage.Width, stage.Height));
                 if (area.IsEmpty || area.Width < 32 || area.Height < 32) area = new Rect(0, 0, stage.Width, stage.Height);
-                toolbar.Visibility = Visibility.Visible; toolbar.MaxWidth = Math.Min(imageText == null ? 680 : 720, area.Width - 16);
-                toolbar.Measure(new Size(toolbar.MaxWidth, stage.Height));
-                Canvas.SetLeft(toolbar, Math.Max(area.Left + 8, Math.Min(area.Right - toolbar.DesiredSize.Width - 8, selection.Right - toolbar.DesiredSize.Width)));
-                double below = selection.Bottom + 40;
-                Canvas.SetTop(toolbar, below + toolbar.DesiredSize.Height < area.Bottom ? below : selection.Top - area.Top > toolbar.DesiredSize.Height + 42 ? selection.Top - toolbar.DesiredSize.Height - 40 : Math.Max(area.Top + 8, area.Bottom - toolbar.DesiredSize.Height - 8));
+                options.Visibility = annotationOptions.Visibility;
+                toolbar.Visibility = Visibility.Visible; toolbar.MaxWidth = Math.Max(1, area.Width - 16);
+                toolbar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                double left = Math.Max(area.Left + 8, Math.Min(area.Right - toolbar.DesiredSize.Width - 8, selection.Right - toolbar.DesiredSize.Width));
+                double below = selection.Bottom + 7;
+                double top = below + toolbar.DesiredSize.Height < area.Bottom ? below : selection.Top - area.Top > toolbar.DesiredSize.Height + 8 ? selection.Top - toolbar.DesiredSize.Height - 7 : Math.Max(area.Top + 8, area.Bottom - toolbar.DesiredSize.Height - 8);
+                Place(toolbar, left, top);
+                toolbarRect = new Rect(left, top, toolbar.DesiredSize.Width, toolbar.DesiredSize.Height);
+                if (toolbarRect.IntersectsWith(new Rect(hintLeft, hintTop, hint.DesiredSize.Width, hint.DesiredSize.Height)))
+                    Place(hint, hintLeft, Math.Max(area.Top, top - hint.DesiredSize.Height - 3));
             }
+            UpdateNavigation();
+            UpdateHelp();
+        }
+        private static void Place(UIElement item, double x, double y)
+        {
+            // Canvas.Left/Top invalidates arrangement of all siblings on every move.
+            var offset = item.RenderTransform as TranslateTransform;
+            if (offset == null) item.RenderTransform = offset = new TranslateTransform();
+            offset.X = x; offset.Y = y;
         }
         private static void SetOutlineEdge(System.Windows.Shapes.Rectangle edge, double left, double top, double width, double height)
         {
-            Canvas.SetLeft(edge, left); Canvas.SetTop(edge, top);
+            Place(edge, left, top);
             edge.Width = width; edge.Height = height;
         }
         private void Reset()
@@ -414,7 +565,8 @@ namespace Snapline
             if (finishing) return;
             EndTextSelection();
             SetColorPicking(false); colorPickerButton.IsEnabled = false;
-            selected = false; selection = Rect.Empty; annotations = null; ink = null; selectionLayer.Children.Clear(); annotationHost.Children.Clear();
+            selected = false; selection = Rect.Empty; annotations = null; ink = null; selectionLayer.Children.Clear(); annotationHost.Children.Clear(); annotationOptions.Children.Clear();
+            ClearReplay();
             toolbar.Visibility = Visibility.Collapsed; hoverCandidates.Clear(); UpdateHover(pointer);
             UpdateLens(pointer);
         }
@@ -432,11 +584,12 @@ namespace Snapline
             if (engine == null) { Redraw(); return; }
             BitmapSource image = RenderSelection();
             var layer = new ImageText(image.PixelWidth, image.PixelHeight);
+            if (replayImage != null) layer.LayoutTransform = ReplayScale();
             imageText = layer;
             layer.StatusChanged += Redraw;
             selectionLayer.Children.Add(layer);
             stage.Cursor = null;
-            Ui.Select(ocrButton, true);
+            CaptureUi.Select(ocrButton, true);
             ocrCopyButton.Visibility = Visibility.Visible;
             Redraw();
             layer.Focus();
@@ -452,7 +605,7 @@ namespace Snapline
                 selectionLayer.Children.Remove(imageText);
                 imageText = null;
                 ocrCopyButton.Visibility = Visibility.Collapsed;
-                Ui.Select(ocrButton, false);
+                CaptureUi.Select(ocrButton, false);
             }
             Redraw();
         }
@@ -466,8 +619,9 @@ namespace Snapline
                 return;
             }
             if (annotations != null && annotations.IsTextEditing) return;
-            Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+            Key key = e.Key == Key.System ? e.SystemKey : e.Key == Key.ImeProcessed ? e.ImeProcessedKey : e.Key;
             bool control = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+            if (CaptureCommand(key, Keyboard.Modifiers, e.IsRepeat)) { e.Handled = true; return; }
             if (!selected && !dragging && Keyboard.Modifiers == ModifierKeys.None && (key == Key.D1 || key == Key.NumPad1 || key == Key.D2 || key == Key.NumPad2))
             {
                 ChangeHoverLevel(key == Key.D1 || key == Key.NumPad1 ? 1 : -1); e.Handled = true;
@@ -483,13 +637,12 @@ namespace Snapline
                 Point next = Clamp(pointer + new Vector(key == Key.A ? -1 : key == Key.D ? 1 : 0, key == Key.W ? -1 : key == Key.S ? 1 : 0));
                 Native.SetCursorPos(screen.Bounds.Left + (int)next.X, screen.Bounds.Top + (int)next.Y); UpdateLens(next); UpdateHover(next); e.Handled = true;
             }
-            else if (e.Key == Key.Escape) { if (pickingColor) SetColorPicking(false); else Close(); e.Handled = true; }
+            else if (e.Key == Key.Escape) { if (pickingColor) SetColorPicking(false); else if (replayImage != null) ReturnToLive(); else Close(); e.Handled = true; }
             else if (selected && annotations.HandleKey(e)) e.Handled = true;
             else if (selected && control && key == Key.T) { PinSelection(); e.Handled = true; }
-            else if (control && key == Key.A) { SetSelection(new Rect(0, 0, stage.Width, stage.Height)); e.Handled = true; }
             else if (selected && (e.Key == Key.Enter || control && e.Key == Key.C)) { Finish(); e.Handled = true; }
             else if (selected && control && e.Key == Key.S) { SaveAs(); e.Handled = true; }
-            else if (selected && !pickingColor && annotations.Tool == AnnotationTool.Hand && !annotations.HasAnnotations && (e.Key == Key.Left || e.Key == Key.Right || e.Key == Key.Up || e.Key == Key.Down))
+            else if (selected && replayImage == null && !pickingColor && annotations.Tool == AnnotationTool.Hand && !annotations.HasAnnotations && (e.Key == Key.Left || e.Key == Key.Right || e.Key == Key.Up || e.Key == Key.Down))
             {
                 double x = e.Key == Key.Left ? -1 : e.Key == Key.Right ? 1 : 0, y = e.Key == Key.Up ? -1 : e.Key == Key.Down ? 1 : 0;
                 if (control || (Keyboard.Modifiers & ModifierKeys.Shift) != 0)
@@ -510,7 +663,13 @@ namespace Snapline
         {
             if (!selected || finishing || pinImage == null) return;
             EndTextSelection();
-            try { pinImage(RenderSelection()); Close(); }
+            try
+            {
+                var result = RenderSelection();
+                pinImage(result);
+                history.Add(screen.Bounds, replayImage == null ? selection : Rect.Empty, null, result);
+                Close();
+            }
             catch (NotSupportedException ex) { MessageBox.Show(this, ex.Message, "Snapline 贴图"); }
         }
         private async void Finish()
@@ -543,7 +702,8 @@ namespace Snapline
             try
             {
                 BitmapSource image = RenderSelection();
-                await Task.Run(delegate { File.WriteAllBytes(dialog.FileName, Store.Encode(image)); });
+                await Task.Run(delegate { Store.SavePng(dialog.FileName, image); });
+                Remember(dialog.FileName);
             }
             catch (Exception ex)
             {

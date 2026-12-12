@@ -29,6 +29,7 @@ namespace Snapline
         internal static void Run(string root, string artifacts, Action<bool, string> check)
         {
             VerifyClipboardRetry(check);
+            VerifyMaskUpdates(check);
             BitmapSource original = App.DemoImage(0);
             var canvas = new InkCanvas { Width = original.PixelWidth, Height = original.PixelHeight, Background = new ImageBrush(original) { Stretch = Stretch.Fill } };
             var tools = new AnnotationTools(canvas, original);
@@ -136,9 +137,28 @@ namespace Snapline
                 var annotated = capture.RenderSelection();
                 check(annotated.PixelWidth == 301 && !Pixels(annotated).SequenceEqual(Pixels(expected)), "capture exports annotations without dim mask border or toolbar");
                 File.WriteAllBytes(Path.Combine(artifacts, "capture-annotation.png"), Store.Encode(annotated));
+                var editor = capture.Annotations;
+                editor.Undo();
+                capture.SetSelection(new Rect(68, 78, 301, 201));
+                editor.Redo();
+                var moved = capture.RenderSelection();
+                check(ReferenceEquals(editor, capture.Annotations) && !editor.HasAnnotations && !(moved is CroppedBitmap)
+                    && Pixels(moved).SequenceEqual(Pixels(new CroppedBitmap(original, new Int32Rect(68, 78, 301, 201)))),
+                    "moving an unmarked selection resets redo and exports only the new pixels without retaining the desktop");
+                capture.SetSelection(new Rect(30, 55, 240, 160));
+                editor.AddMark(AnnotationTool.Line, new Point(8, 8), new Point(100, 8));
+                var resized = capture.RenderSelection();
+                check(resized.PixelWidth == 240 && resized.PixelHeight == 160 && Pixels(resized).Skip(240 * 4 * 25).SequenceEqual(
+                    Pixels(new CroppedBitmap(original, new Int32Rect(30, 80, 240, 135)))),
+                    "resizing refreshes the export brush under new annotations");
+                editor.Undo();
+                capture.SetSelection(new Rect(0, 0, original.PixelWidth, original.PixelHeight));
+                check(ReferenceEquals(original, capture.RenderSelection()), "clean full-screen capture reuses the frozen source");
                 check(completions == 0, "selection and annotation do not save or change clipboard before completion");
             }
             finally { capture.Close(); }
+            VerifyCaptureCommands(root, artifacts, original, check);
+            VerifyReplayInput(root, artifacts, original, check);
             VerifyCompactToolbar(original, artifacts, check);
             VerifyImageText(check);
             var settings = new Store(Path.Combine(root, "capture-settings"), false);
@@ -176,6 +196,10 @@ namespace Snapline
             using (var source = CaptureHotkey.CreateMessageSource())
             {
                 int fired = 0;
+                int updates = 0;
+                bool listening = source.ListenForClipboard(delegate { updates++; });
+                Native.SendMessage(source.Handle, 0x031D, IntPtr.Zero, IntPtr.Zero);
+                check(listening && updates == 1, "resident window routes clipboard updates without reading or replacing clipboard contents");
                 using (var hotkey = new CaptureHotkey(source, delegate { fired++; }))
                 {
                     bool registered = hotkey.Register("Ctrl+Alt+Shift+F23");
@@ -183,6 +207,25 @@ namespace Snapline
                     check(registered && fired == 1, "native hotkey works before creating any shelf window");
                 }
             }
+        }
+        private static void VerifyMaskUpdates(Action<bool, string> check)
+        {
+            const int width = 207, height = 151;
+            var mask = new CaptureMask(width, height);
+            mask.Measure(new Size(width, height)); mask.Arrange(new Rect(0, 0, width, height));
+            var pixels = new byte[width * height * 4];
+            foreach (Rect rect in new[] { new Rect(10, 8, 180, 130), new Rect(11, 8, 180, 130), new Rect(64, 64, 64, 64),
+                new Rect(128, 0, 79, 64), new Rect(32, 35, 0, 4), new Rect(0, 0, width, height), Rect.Empty })
+            {
+                mask.Reveal(rect);
+                var render = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+                render.Render(mask); render.CopyPixels(pixels, width * 4, 0);
+                for (int y = 0; y < height; ++y)
+                    for (int x = 0; x < width; ++x)
+                        if (pixels[(y * width + x) * 4 + 3] != (rect.Contains(x + .5, y + .5) ? 0 : 130))
+                            throw new InvalidOperationException("mask mismatch at " + x + "," + y + " for " + rect);
+            }
+            check(true, "mask pixel coverage after one-pixel moves, resize, touching edges, disjoint, empty and full selections");
         }
         private static void VerifyClipboardRetry(Action<bool, string> check)
         {
@@ -285,6 +328,225 @@ namespace Snapline
                 throw new InvalidOperationException("内置组件识别测试图片的结果为 [" + string.Join(" | ", lines.Select(line => line.Text)) + "]。");
         }
 
+        private static void VerifyCaptureCommands(string root, string artifacts, BitmapSource original, Action<bool, string> check)
+        {
+            var bounds = new System.Drawing.Rectangle(0, 0, 640, 400);
+            var screen = new ScreenCapture { Bounds = bounds, Image = original };
+            var window = new Rect(20, 20, 590, 240);
+            screen.Windows.Add(new CaptureTarget(new IntPtr(1), window));
+            var history = new CaptureHistory();
+            var capture = new CaptureWindow(screen, delegate { return Task.FromResult(true); }, history: history);
+            var leaf = new Rect(310, 110, 120, 45);
+            int lookups = 0;
+            capture.LookupControls = delegate
+            {
+                System.Threading.Interlocked.Increment(ref lookups);
+                return new System.Collections.Generic.List<Rect> { leaf, window };
+            };
+            var surface = (Canvas)capture.Content;
+            try
+            {
+                var p = new Point(350, 130);
+                capture.UpdateLens(p); capture.UpdateHover(p);
+                WaitForHover(delegate { return capture.Hover == leaf; });
+                check(capture.Hover == leaf, "control detection starts enabled");
+                capture.CaptureCommand(Key.Tab, ModifierKeys.None, false);
+                capture.UpdateHover(new Point(356, 130));
+                CollectionTests.Wait(Task.Delay(60));
+                check(capture.Hover == window && lookups == 1, "Tab selects whole windows and stops control lookups");
+                capture.CaptureCommand(Key.Tab, ModifierKeys.None, false);
+                WaitForHover(delegate { return capture.Hover == leaf; });
+                check(capture.Hover == leaf && lookups == 2, "Tab immediately resumes element lookup at the same point");
+                surface.Measure(new Size(640, 400)); surface.Arrange(new Rect(0, 0, 640, 400)); surface.UpdateLayout();
+                var help = surface.Children.OfType<Border>().Single(b => Equals(b.Tag, "shortcut-help") && b.Visibility == Visibility.Visible);
+                check(help.Opacity == 1 && help.TransformToAncestor(surface).Transform(new Point(0, help.ActualHeight)) == new Point(0, 400) &&
+                    ShortcutRows(help) == 6 && Descendants<Button>(help).Count() == 3,
+                    "six shortcut rows include clickable history and cursor commands in the lower left corner");
+                var render = new RenderTargetBitmap(640, 400, 96, 96, PixelFormats.Pbgra32); render.Render(surface);
+                File.WriteAllBytes(Path.Combine(artifacts, "capture-shortcuts.png"), Store.Encode(render));
+                capture.UpdateLens(new Point(10, 390));
+                check(help.Opacity == 0 && !help.IsHitTestVisible, "the non-button area gets out of the pointer's way");
+                capture.UpdateLens(new Point(170, 375));
+                check(help.Opacity == 1 && help.IsHitTestVisible, "the actions remain visible under the mouse");
+                capture.UpdateLens(p);
+                capture.CaptureCommand(Key.R, ModifierKeys.None, false);
+                check(capture.Selection.IsEmpty, "empty history cannot create a selection");
+                var all = new Rect(0, 0, 4480, 1440); var monitor = new Rect(1920, 0, 2560, 1440);
+                check(CaptureWindow.SelectScreen(monitor, all, Rect.Empty) == monitor &&
+                    CaptureWindow.SelectScreen(monitor, all, monitor) == all && CaptureWindow.SelectScreen(monitor, all, all) == monitor,
+                    "Ctrl+A alternates between the pointer monitor and all monitors");
+                capture.CaptureCommand(Key.A, ModifierKeys.Control, false);
+                check(capture.Selection == new Rect(0, 0, 640, 400) && ReferenceEquals(original, capture.RenderSelection()),
+                    "Ctrl+A exports only original screen pixels without the shortcut overlay");
+
+                var first = new Rect(20, 20, 80, 40);
+                var second = new Rect(160, 110, 80, 40);
+                var previous = new CroppedBitmap(original, new Int32Rect(10, 10, 80, 40)); previous.Freeze();
+                var store = new Store(Path.Combine(root, "command-history"), false);
+                capture.SetSelection(first);
+                CollectionTests.Wait(store.AddAsync(delegate { return previous; }, stored: capture.Remember));
+                capture.SetSelection(second);
+                CollectionTests.Wait(store.AddAsync(delegate { return previous; }, stored: capture.Remember));
+                CollectionTests.Wait(store.StopAsync());
+                check(history.Count == 2 && store.Items.Count == 1, "successful duplicate captures keep both areas while sharing one PNG");
+                capture.CaptureCommand(Key.R, ModifierKeys.None, false);
+                check(capture.Selection == second, "R restores the latest capture rectangle");
+                capture.CaptureCommand(Key.R, ModifierKeys.None, false);
+                check(capture.Selection == first, "R cycles older capture areas");
+                capture.CaptureCommand(Key.R, ModifierKeys.Shift, false);
+                check(capture.Selection == second, "Shift+R cycles toward newer areas");
+                capture.SetSelection(leaf);
+                capture.CaptureCommand(Key.OemComma, ModifierKeys.None, false);
+                WaitForHover(delegate { return capture.Selection == second; });
+                check(capture.Selection == second && Pixels(capture.RenderSelection()).SequenceEqual(Pixels(previous)),
+                    "comma loads the exported image, not today's pixels inside the old rectangle");
+                capture.CaptureCommand(Key.OemComma, ModifierKeys.None, false);
+                WaitForHover(delegate { return capture.Selection == first; });
+                check(capture.Selection == first, "comma steps backward in screenshot history");
+                capture.CaptureCommand(Key.OemPeriod, ModifierKeys.None, false);
+                WaitForHover(delegate { return capture.Selection == second; });
+                check(capture.Selection == second, "period steps forward in screenshot history");
+                capture.CaptureCommand(Key.OemPeriod, ModifierKeys.None, false);
+                check(capture.Selection == leaf, "period restores the live selection after the newest record");
+
+                screen.CursorPatch = BitmapSource.Create(2, 1, 96, 96, PixelFormats.Bgr32, null, new byte[] { 10, 20, 30, 0, 40, 50, 60, 0 }, 8);
+                screen.CursorPatch.Freeze(); screen.CursorBounds = new Int32Rect(309, 110, 2, 1);
+                var clean = Pixels(capture.RenderSelection());
+                capture.CaptureCommand(Key.Oem3, ModifierKeys.None, false);
+                var shown = Pixels(capture.RenderSelection());
+                check(shown.Take(4).SequenceEqual(new byte[] { 40, 50, 60, 255 }) && shown.Skip(4).SequenceEqual(clean.Skip(4)),
+                    "backtick composites only the clipped cursor patch at its captured location");
+                capture.CaptureCommand(Key.D1, ModifierKeys.Shift, false);
+                check(Pixels(capture.RenderSelection()).SequenceEqual(clean), "exclamation restores exact cursor-free pixels");
+                capture.Annotations.AddMark(AnnotationTool.Rectangle, new Point(5, 5), new Point(30, 30));
+                capture.CaptureCommand(Key.R, ModifierKeys.None, false);
+                capture.CaptureCommand(Key.A, ModifierKeys.Control, false);
+                check(capture.Selection == leaf && capture.Annotations.HasAnnotations, "history and full-screen keys protect unfinished annotations");
+            }
+            finally { capture.Close(); }
+        }
+
+        [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+        private static extern bool PostKey(IntPtr target, uint message, IntPtr key, IntPtr state);
+
+        private static int ShortcutRows(Border help)
+        {
+            return ((StackPanel)help.Child).Children.OfType<StackPanel>()
+                .Where(group => group.Visibility == Visibility.Visible).Sum(group => group.Children.Count);
+        }
+
+        private static void VerifyReplayInput(string root, string artifacts, BitmapSource original, Action<bool, string> check)
+        {
+            string path = Path.Combine(root, "replay-input");
+            var seed = new Store(path, false);
+            var large = new TransformedBitmap(original, new ScaleTransform(2, 2)); large.Freeze();
+            seed.Add(large);
+            var small = new CroppedBitmap(original, new Int32Rect(35, 40, 160, 100)); small.Freeze();
+            seed.Add(small);
+            File.SetLastWriteTimeUtc(seed.Items[1].Path, DateTime.UtcNow.AddMinutes(-5));
+            var store = new Store(path, deferHistory: true);
+            var screen = new ScreenCapture { Bounds = new System.Drawing.Rectangle(90, 80, 640, 400), Image = original,
+                CursorBounds = new Int32Rect(221, 100, 12, 20) };
+            screen.CursorPatch = BitmapSource.Create(12, 20, 96, 96, PixelFormats.Bgr32, null, new byte[12 * 20 * 4], 12 * 4);
+            screen.CursorPatch.Freeze();
+            var capture = new CaptureWindow(screen, delegate { return Task.FromResult(true); }, history: new CaptureHistory(store));
+            capture.AddHandler(Mouse.PreviewMouseMoveEvent, new MouseEventHandler(delegate(object sender, MouseEventArgs e) { e.Handled = true; }));
+            var surface = (Canvas)capture.Content;
+            try
+            {
+                capture.Show(); capture.UpdateLayout(); CollectionTests.Wait(Task.Delay(100));
+                var handle = new WindowInteropHelper(capture).Handle;
+                // Send only to the isolated overlay. Exercise WPF input routing, never global input.
+                Action<int> press = vk =>
+                {
+                    if (!PostKey(handle, 0x100, (IntPtr)vk, (IntPtr)1) || !PostKey(handle, 0x101, (IntPtr)vk, (IntPtr)(-1073741823)))
+                        throw new InvalidOperationException("无法向隔离测试窗口发送按键。");
+                    CollectionTests.Wait(Task.Delay(40));
+                };
+                Action<string> snapshot = name =>
+                {
+                    capture.UpdateLayout();
+                    var bitmap = new RenderTargetBitmap(640, 400, 96, 96, PixelFormats.Pbgra32);
+                    bitmap.Render(surface);
+                    File.WriteAllBytes(Path.Combine(artifacts, name + ".png"), Store.Encode(bitmap));
+                };
+                capture.UpdateLens(new Point(310, 150));
+                var help = surface.Children.OfType<Border>().Single(b => Equals(b.Tag, "shortcut-help") && b.Visibility == Visibility.Visible);
+                var toggle = Descendants<Button>(help).Single(b => Equals(b.Content, "显示捕获的鼠标指针"));
+                var older = Descendants<Button>(help).Single(b => Equals(b.Content, "上一张"));
+                var newer = Descendants<Button>(help).Single(b => Equals(b.Content, "下一张"));
+                Func<Button, bool> reachable = button =>
+                {
+                    capture.UpdateLayout();
+                    var center = button.TransformToAncestor(surface).Transform(new Point(button.ActualWidth / 2, button.ActualHeight / 2));
+                    capture.UpdateLens(center);
+                    capture.UpdateLayout();
+                    var target = surface.InputHitTest(center) as DependencyObject;
+                    return help.IsVisible && help.Opacity == 1 && target != null && (target == button || button.IsAncestorOf(target));
+                };
+                toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                check(Equals(toggle.Content, "隐藏捕获的鼠标指针") && store.Items.Count == 0, "mouse toggle enables the frozen pointer without scanning history");
+                snapshot("capture-pointer-on");
+                press(0xc0);
+                check(Equals(toggle.Content, "显示捕获的鼠标指针"), "native key for backtick toggles the same cursor state as the button");
+                var area = new Rect(190, 70, 220, 140);
+                capture.SetSelection(area);
+                var baseline = Pixels(capture.RenderSelection());
+                check(ShortcutRows(help) == 2 && reachable(older) && reachable(newer) && reachable(toggle),
+                    "selected actions stay clickable on a small screen without overlapping the toolbar");
+                snapshot("capture-selected-compact");
+                toggle.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                    { RoutedEvent = Mouse.PreviewMouseDownEvent });
+                check(capture.Selection == area && !surface.IsMouseCaptured, "pressing a shortcut button never starts a new selection drag");
+                toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                check(Equals(toggle.Content, "隐藏捕获的鼠标指针") && capture.Selection == area && !Pixels(capture.RenderSelection()).SequenceEqual(baseline),
+                    "selected actions toggle the frozen cursor in exported pixels without changing the selection");
+                toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                check(Pixels(capture.RenderSelection()).SequenceEqual(baseline), "selected cursor button restores the original pixels");
+                press(0xc0);
+                byte[] shown = Pixels(capture.RenderSelection());
+                int start = (30 * 220 + 31) * 4;
+                check(!shown.SequenceEqual(baseline) && shown[start] == 0 && shown[start + 1] == 0 && shown[start + 2] == 0,
+                    "native key inserts the frozen pointer into an already selected capture");
+                press(0xc0);
+                check(Pixels(capture.RenderSelection()).SequenceEqual(baseline), "native key restores a pixel-identical export without cursor, ring or feedback");
+                press(0xbc);
+                WaitForHover(delegate { return capture.Selection != area; });
+                check(capture.Selection.Width == 160 && Pixels(capture.RenderSelection()).SequenceEqual(Pixels(small)) &&
+                    store.Items.Count == 2 && store.Items.All(s => s.Image == null), "native key replays a saved PNG across restarts without decoding shelf thumbnails");
+                snapshot("capture-replay");
+                press(0xbc);
+                WaitForHover(delegate { return capture.Selection.Width != 160; });
+                check(capture.Selection.Width < large.PixelWidth && Pixels(capture.RenderSelection()).SequenceEqual(Pixels(large)),
+                    "visible overlay history fits a large image but exports every original pixel");
+                press(0xbe);
+                WaitForHover(delegate { return capture.Selection.Width == 160; });
+                check(capture.Selection.Width == 160, "native key for period navigates to the newer capture");
+                var back = Descendants<Button>(surface).Single(b => Equals(b.Content, "返回截屏"));
+                back.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                check(capture.Selection == area && Pixels(capture.RenderSelection()).SequenceEqual(baseline),
+                    "return button restores the live selection and its original pixels");
+                check(reachable(older), "selected actions return with the live capture");
+                older.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                WaitForHover(delegate { return capture.Selection.Width == 160; });
+                check(capture.Selection.Width == 160 && !help.IsVisible && back.IsVisible &&
+                    Pixels(capture.RenderSelection()).SequenceEqual(Pixels(small)), "selected history button opens the original PNG with replay navigation");
+                press(0x1b);
+                check(capture.Selection == area && reachable(toggle), "Esc restores both selection and selected cursor button");
+                capture.SetSelection(new Rect(0, 0, 640, 400));
+                check(ShortcutRows(help) == 2 && reachable(older) && reachable(newer) && reachable(toggle) &&
+                    Pixels(capture.RenderSelection()).SequenceEqual(Pixels(original)), "full-screen selection keeps both action rows clickable but outside the export");
+                snapshot("capture-selected-full");
+            }
+            finally { capture.Close(); CollectionTests.Wait(store.StopAsync()); }
+        }
+
+        private static void WaitForHover(Func<bool> ready)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (!ready() && clock.ElapsedMilliseconds < 3000) CollectionTests.Wait(Task.Delay(15));
+        }
+
         private static void VerifyCompactToolbar(BitmapSource original, string artifacts, Action<bool, string> check)
         {
             foreach (int width in new[] { 1280, 320 })
@@ -297,22 +559,81 @@ namespace Snapline
                     capture.SetSelection(new Rect(width == 1280 ? 250 : 40, 180, width == 1280 ? 760 : 200, 200));
                     var surface = (Canvas)capture.Content;
                     surface.Measure(new Size(width, 800)); surface.Arrange(new Rect(0, 0, width, 800)); surface.UpdateLayout();
-                    var toolbar = surface.Children.OfType<Border>().Single(border => border.Child is WrapPanel);
+                    var toolbar = surface.Children.OfType<Border>().Single(border => Equals(border.Tag, "capture-toolbar"));
                     var buttons = Descendants<Button>(toolbar).Where(button => button.Visibility == Visibility.Visible).ToArray();
-                    string[] expected = { "hand", "pen", "rectangle", "ellipse", "line", "arrow", "text", "mosaic", "eraser", "undo", "redo", "color", "width", "picker", "reselect", "save", "pin", "close", "check" };
+                    string[] expected = { "shapes", "arrows", "marker", "hand", "pen", "rectangle", "ellipse", "line", "arrow", "text", "mosaic", "eraser", "undo", "redo", "color", "width", "picker", "reselect", "save", "pin", "close", "check" };
                     if (Recognition.Included) expected = expected.Concat(new[] { "ocr" }).ToArray();
                     check(buttons.Length == expected.Length && expected.All(tag => buttons.Count(button => Equals(button.Tag, tag)) == 1)
                         && buttons.All(button => button.Content is System.Windows.Shapes.Path && !string.IsNullOrWhiteSpace(System.Windows.Automation.AutomationProperties.GetName(button))),
                         "compact capture toolbar retains every action as an accessible vector button at " + width);
-                    check(buttons.All(button =>
+                    var rows = (StackPanel)toolbar.Child;
+                    var main = Descendants<Button>(rows.Children[0]).Where(b => b.Visibility == Visibility.Visible).ToArray();
+                    string[] order = { "shapes", "arrows", "pen", "marker", "mosaic", "text", "eraser", "undo", "redo" };
+                    if (Recognition.Included) order = order.Concat(new[] { "ocr" }).ToArray();
+                    check(main.Select(b => (string)b.Tag).SequenceEqual(order.Concat(new[] { "close", "pin", "save", "check" })) &&
+                        rows.Children[1].Visibility == Visibility.Collapsed, "capture main row uses grouped drawing tools followed by history and output actions");
+                    Func<Button, bool> fits = button =>
                     {
                         Rect bounds = button.TransformToAncestor(toolbar).TransformBounds(new Rect(button.RenderSize));
                         return bounds.Left >= 0 && bounds.Top >= 0 && bounds.Right <= toolbar.ActualWidth + .1 && bounds.Bottom <= toolbar.ActualHeight + .1 && bounds.Width >= 31 && bounds.Height >= 31;
-                    }), "compact capture buttons stay inside the toolbar with 32px hit areas at " + width);
-                    if (width == 1280) check(toolbar.ActualHeight <= 44 && toolbar.ActualWidth <= 680, "desktop capture toolbar fits every action into one compact row");
+                    };
+                    check(main.All(fits), "compact capture buttons stay inside the toolbar with 32px hit areas at " + width);
+                    if (width == 1280) check(toolbar.ActualHeight == 34 && toolbar.ActualWidth == (Recognition.Included ? 460 : 428), "desktop capture toolbar has a 34px single row with two dividers");
                     var render = new RenderTargetBitmap(width, 800, 96, 96, PixelFormats.Pbgra32); render.Render(surface);
-                    var crop = new CroppedBitmap(render, new Int32Rect((int)Canvas.GetLeft(toolbar), (int)Canvas.GetTop(toolbar), (int)Math.Ceiling(toolbar.ActualWidth), (int)Math.Ceiling(toolbar.ActualHeight)));
+                    Point location = toolbar.TransformToAncestor(surface).Transform(new Point());
+                    check(location.X >= 0 && location.Y >= 0 && location.X + toolbar.ActualWidth <= width && location.Y + toolbar.ActualHeight <= 800,
+                        "translated toolbar stays within the monitor at " + width);
+                    var crop = new CroppedBitmap(render, new Int32Rect((int)location.X, (int)location.Y, (int)Math.Ceiling(toolbar.ActualWidth), (int)Math.Ceiling(toolbar.ActualHeight)));
                     File.WriteAllBytes(Path.Combine(artifacts, "capture-toolbar-" + width + ".png"), Store.Encode(crop));
+                    var help = surface.Children.OfType<Border>().Single(b => Equals(b.Tag, "shortcut-help"));
+                    var box = help.TransformToAncestor(surface).TransformBounds(new Rect(help.RenderSize));
+                    // The synthetic desktop can extend past the runner's primary monitor.
+                    var monitor = System.Windows.Forms.Screen.FromPoint(System.Drawing.Point.Empty).Bounds;
+                    int right = Math.Min(width, monitor.Right), bottom = Math.Min(800, monitor.Bottom);
+                    check(help.Opacity == 1 && ShortcutRows(help) == 8 && box.Left == 0 && Math.Abs(box.Bottom - bottom) < 1 &&
+                        box.Right <= right + .1 && Descendants<Button>(help).Count() == 3,
+                        "selected actions appear below the original six editing shortcuts at " + width);
+                    if (width == 1280)
+                    {
+                        File.WriteAllBytes(Path.Combine(artifacts, "capture-selected.png"), Store.Encode(render));
+                        var legend = new CroppedBitmap(render, new Int32Rect((int)box.Left, (int)box.Top, (int)box.Width, (int)box.Height));
+                        File.WriteAllBytes(Path.Combine(artifacts, "capture-selected-actions.png"), Store.Encode(legend));
+                        var originalArea = capture.Selection;
+                        capture.SetSelection(new Rect(0, 600, 400, 200)); surface.UpdateLayout();
+                        var moved = help.TransformToAncestor(surface).TransformBounds(new Rect(help.RenderSize));
+                        check(help.Opacity == 1 && moved.Right == right && moved.Bottom == bottom && !moved.IntersectsWith(capture.Selection) &&
+                            !moved.IntersectsWith(toolbar.TransformToAncestor(surface).TransformBounds(new Rect(toolbar.RenderSize))),
+                            "a bottom-left selection moves the complete legend away from both the selection and toolbar");
+                        capture.SetSelection(originalArea); surface.UpdateLayout();
+                    }
+                    Action<string> click = tag => buttons.Single(button => Equals(button.Tag, tag)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    click("shapes"); surface.UpdateLayout();
+                    check(capture.Annotations.Tool == AnnotationTool.Rectangle && rows.Children[1].Visibility == Visibility.Visible &&
+                        buttons.All(fits), "all expanded capture controls have 32px hit areas, including on narrow screens at " + width);
+                    if (width == 1280)
+                    {
+                        render.Clear(); render.Render(surface);
+                        var expanded = new CroppedBitmap(render, new Int32Rect((int)location.X, (int)location.Y, (int)toolbar.ActualWidth, (int)toolbar.ActualHeight));
+                        File.WriteAllBytes(Path.Combine(artifacts, "capture-tools.png"), Store.Encode(expanded));
+                    }
+                    click("ellipse"); check(capture.Annotations.Tool == AnnotationTool.Ellipse, "shape options can switch to ellipse");
+                    click("arrows"); check(capture.Annotations.Tool == AnnotationTool.Arrow, "arrow group starts with arrow");
+                    click("line"); check(capture.Annotations.Tool == AnnotationTool.Line, "arrow options can switch to a plain line");
+                    click("marker");
+                    var ink = Descendants<InkCanvas>(surface).Single();
+                    check(ink.DefaultDrawingAttributes.IsHighlighter && ink.DefaultDrawingAttributes.Height > 3 &&
+                        ink.EditingMode == InkCanvasEditingMode.Ink, "marker uses a broad translucent ink stroke");
+                    var start = new StylusPointCollection { new StylusPoint(15, 20), new StylusPoint(110, 20) };
+                    byte[] clean = Pixels(capture.RenderSelection());
+                    ink.Strokes.Add(new System.Windows.Ink.Stroke(start, ink.DefaultDrawingAttributes.Clone()));
+                    var marked = Pixels(capture.RenderSelection());
+                    int spot = (20 * (int)ink.Width + 70) * 4;
+                    check(marked[spot] > 0 && marked[spot] < clean[spot] && marked[spot + 3] == 255,
+                        "highlighted pixels retain the original background through the marker");
+                    ink.Strokes.Clear();
+                    click("pen");
+                    check(!ink.DefaultDrawingAttributes.IsHighlighter && ink.DefaultDrawingAttributes.Height == 3 &&
+                        ink.DefaultDrawingAttributes.Color == Colors.OrangeRed, "pen restores its own color and width after highlighting");
                     if (width == 1280)
                     {
                         capture.Show(); capture.UpdateLayout();
@@ -322,7 +643,6 @@ namespace Snapline
                             .Select(source => Descendants<Button>(source.RootVisual).Where(button => Equals(button.Tag, "color")).ToArray())
                             .Single(group => group.Length == 6);
                         swatches.Single(button => Equals(button.ToolTip, "标注颜色：蓝色")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        var ink = Descendants<InkCanvas>(surface).Single();
                         check(ink.DefaultDrawingAttributes.Color == Colors.DodgerBlue, "compact color popup preserves all six swatches and applies the selected color");
                         var widths = buttons.Single(button => Equals(button.Tag, "width"));
                         widths.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); CollectionTests.Wait(Task.Delay(30));
@@ -331,6 +651,16 @@ namespace Snapline
                         menu.Items.OfType<MenuItem>().Single(item => Equals(item.Tag, 8.0)).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); menu.IsOpen = false;
                         check(ink.DefaultDrawingAttributes.Width == 8 && menu.Items.OfType<MenuItem>().Select(item => (double)item.Tag).SequenceEqual(new[] { 2.0, 3, 5, 8 }),
                             "compact stroke-width button preserves every existing width option");
+                        click("pen");
+                        check(capture.Annotations.Tool == AnnotationTool.Hand && rows.Children[1].Visibility == Visibility.Collapsed, "clicking the active drawing tool again collapses options and restores selection mode");
+                        capture.SetSelection(new Rect(180, 95, 550, 300)); capture.UpdateLayout();
+                        check(!ink.IsVisible, "idle hand tool does not move a full transparent ink surface");
+                        buttons.Single(button => Equals(button.Tag, "pen")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        capture.UpdateLayout();
+                        var target = surface.InputHitTest(new Point(210, 110)) as DependencyObject;
+                        check(ink.IsVisible && ink.TransformToAncestor(surface).Transform(new Point()) == new Point(180, 95)
+                            && target != null && (target == ink || ink.IsAncestorOf(target)),
+                            "selecting a pen makes the relocated canvas receive input over the new selection");
                     }
                 }
                 finally { capture.Close(); }

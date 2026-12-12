@@ -103,6 +103,7 @@ namespace Snapline
                         "opening a deferred shelf loads frozen thumbnails without duplicating history");
                 }
                 finally { Wait(deferred.StopAsync()); }
+                VerifyDeferredHistory(root, check);
                 Task<bool> invalid = store.ImportAsync(Path.Combine(root, "missing.png"));
                 Task<bool> afterFailure = store.AddAsync(delegate { return App.DemoImage(2); });
                 try { Wait(invalid); check(false, "missing input must fail"); } catch (FileNotFoundException) { }
@@ -197,13 +198,63 @@ namespace Snapline
                     return (Task<bool>)dispatcher.Invoke(new Func<Task<bool>>(delegate { return liveStore.ImportAsync(path); }));
                 }, delegate(string message) { committed.TrySetException(new IOException(message)); }))
                 {
+                    File.WriteAllBytes(Path.Combine(liveFolder, "old.png"), Store.Encode(App.DemoImage(2)));
                     collector.Start(); File.Copy(source, Path.Combine(liveFolder, "first-after-start.png"));
                     Wait(committed.Task);
                     check(committed.Task.Result && liveStore.Items.Count == 1 && File.Exists(liveStore.Items[0].Path),
-                        "real folder timer and dispatcher integration persist first new capture and update UI after save");
+                        "folder notification and dispatcher persist the first new capture and update UI after save");
+                    committed = new TaskCompletionSource<bool>();
+                    string partial = Path.Combine(liveFolder, "incoming.tmp");
+                    File.WriteAllBytes(partial, Store.Encode(App.DemoImage(1)));
+                    File.Move(partial, Path.Combine(liveFolder, "renamed.png"));
+                    Wait(committed.Task); Wait(Task.Delay(180));
+                    check(committed.Task.Result && liveStore.Items.Count == 2 && Directory.GetFiles(liveStore.Inbox).Length == 2,
+                        "renaming a completed file into the watched folder collects it once and leaves old files alone");
                 }
             }
             finally { Wait(liveStore.StopAsync()); }
+        }
+        private static void VerifyDeferredHistory(string root, Action<bool, string> check)
+        {
+            var store = new Store(Path.Combine(root, "bounded-history"), deferHistory: true);
+            try
+            {
+                var image = App.DemoImage(2);
+                var bytes = Store.Encode(image);
+                var older = Store.Encode(App.DemoImage(1));
+                var start = DateTime.UtcNow.AddHours(-1);
+                for (int i = 0; i < 68; ++i)
+                {
+                    int order = (i * 19) % 68;
+                    string path = Path.Combine(store.Inbox, order + ".png");
+                    File.WriteAllBytes(path, older); File.SetLastWriteTimeUtc(path, start.AddSeconds(order));
+                }
+                var collisions = (byte[])bytes.Clone();
+                collisions[collisions.Length - 1] ^= 1;
+                string different = Path.Combine(store.Inbox, "same-length.png");
+                File.WriteAllBytes(different, collisions);
+                var adding = store.AddAsync(delegate { return image; });
+                Wait(adding);
+                check(adding.Result && store.Items.Count == 60 && store.Items[1].Path == different
+                    && store.Items[1].Fingerprint == Store.Hash(collisions) && store.Items[0].Fingerprint == Store.Hash(bytes)
+                    && File.ReadAllBytes(store.Items[0].Path).SequenceEqual(bytes),
+                    "a length match alone cannot suppress a save and unused buffer capacity never reaches PNG or SHA-256");
+                check(store.Items.Skip(2).Select(s => Path.GetFileNameWithoutExtension(s.Path)).SequenceEqual(
+                    Enumerable.Range(10, 58).Reverse().Select(i => i.ToString())) && Directory.GetFiles(store.Inbox).Length == 70,
+                    "history retains the newest 60 entries in order and never deletes older files");
+                check(store.Items.Where(s => s.Length != bytes.Length).All(s => s.Fingerprint == null),
+                    "deferred history does not hash unrelated file sizes");
+                var reopened = new Store(store.Root, deferHistory: true);
+                try
+                {
+                    var repeat = reopened.AddAsync(delegate { return image; });
+                    Wait(repeat);
+                    check(!repeat.Result && Directory.GetFiles(store.Inbox).Length == 70,
+                        "the matching digest is still found after restart among same-length candidates");
+                }
+                finally { Wait(reopened.StopAsync()); }
+            }
+            finally { Wait(store.StopAsync()); }
         }
     }
 }

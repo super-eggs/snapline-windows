@@ -180,7 +180,7 @@ namespace Snapline
             annotations.CommitText(); var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "PNG 图片|*.png", FileName = "贴图-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".png" };
             if (dialog.ShowDialog(this) != true) return;
             saving = true;
-            try { var image = RenderImage(); await Task.Run(delegate { File.WriteAllBytes(dialog.FileName, Store.Encode(image)); }); }
+            try { var image = RenderImage(); await Task.Run(delegate { Store.SavePng(dialog.FileName, image); }); }
             catch (IOException) { MessageBox.Show(this, "保存失败，请检查磁盘空间和目录权限。", "Snapline 贴图"); }
             catch (UnauthorizedAccessException) { MessageBox.Show(this, "没有权限保存到该目录。", "Snapline 贴图"); }
             finally { saving = false; }
@@ -189,7 +189,8 @@ namespace Snapline
         {
             if (lensImage == null)
             {
-                annotations.CommitText(); lensImage = Preview.RenderAnnotation(canvas);
+                annotations.CommitText();
+                lensImage = annotations.HasAnnotations ? Preview.RenderAnnotation(canvas) : annotations.Original;
                 lens.SetImage(lensImage);
             }
             lens.Sample(pixel); magnifier.HorizontalOffset = cursor.X + 20; magnifier.VerticalOffset = cursor.Y + 20; magnifier.IsOpen = true;

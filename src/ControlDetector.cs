@@ -7,15 +7,20 @@ using Accessibility;
 
 namespace Snapline
 {
+    internal delegate List<Rect> ControlLookup(CaptureTarget target, Point point, System.Drawing.Rectangle desktop,
+        Func<Rect, bool> needParents, Func<bool> cancelled);
+
     internal static class ControlDetector
     {
         private static readonly Guid AccessibleId = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
 
         // Query the recorded underlying HWND: point lookup on the desktop would hit our capture overlay.
-        internal static List<Rect> Find(CaptureTarget target, Point point, System.Drawing.Rectangle desktop)
+        internal static List<Rect> Find(CaptureTarget target, Point point, System.Drawing.Rectangle desktop,
+            Func<Rect, bool> needParents = null, Func<bool> cancelled = null)
         {
+            if (cancelled != null && cancelled()) return null;
+            if (target.Handle == IntPtr.Zero) return new List<Rect> { target.Bounds };
             var rectangles = new List<Rect>();
-            if (target.Handle == IntPtr.Zero) return Normalize(rectangles, target.Bounds, point, desktop);
             int initialized = CoInitializeEx(IntPtr.Zero, 0);
             if (initialized < 0) Marshal.ThrowExceptionForHR(initialized);
             try
@@ -31,14 +36,16 @@ namespace Snapline
                     if (child == IntPtr.Zero || child == window) break;
                     window = child;
                 }
+                if (cancelled != null && cancelled()) return null;
                 Guid iid = AccessibleId;
                 IAccessible current;
                 if (AccessibleObjectFromWindow(window, 0, ref iid, out current) < 0 || current == null)
-                    return Normalize(rectangles, target.Bounds, point, desktop);
+                    return new List<Rect> { target.Bounds };
                 var clock = Stopwatch.StartNew();
                 int childId = 0;
                 for (int depth = 0; depth < 32 && clock.ElapsedMilliseconds < 250; depth++)
                 {
+                    if (cancelled != null && cancelled()) return null;
                     object hit = current.accHitTest(x, y);
                     var next = hit as IAccessible;
                     if (next == null && hit is int && (int)hit != 0)
@@ -54,10 +61,22 @@ namespace Snapline
                     if (next == null || ReferenceEquals(current, next)) break;
                     current = next; childId = 0;
                 }
+                Rect root = target.Bounds;
+                root.Offset(desktop.Left, desktop.Top);
                 for (int depth = 0; current != null && depth < 32; depth++)
                 {
-                    ReadBounds(current, childId, rectangles);
+                    if (cancelled != null && cancelled()) return null;
+                    Rect raw = ReadBounds(current, childId);
+                    // Don't walk out to the desktop or make the first highlight wait for accParent.
+                    if (raw.Contains(root)) break;
+                    AddCandidate(rectangles, raw, target.Bounds, point, desktop);
+                    if (needParents != null && rectangles.Count > 0)
+                    {
+                        if (!needParents(rectangles[0])) return null;
+                        needParents = null;
+                    }
                     if (clock.ElapsedMilliseconds >= 250) break;
+                    if (cancelled != null && cancelled()) return null;
                     if (childId != 0) childId = 0;
                     else current = current.accParent as IAccessible;
                 }
@@ -68,39 +87,43 @@ namespace Snapline
                 if (!(ex is COMException || ex is UnauthorizedAccessException || ex is NotImplementedException || ex is ArgumentException || ex is InvalidCastException)) throw;
             }
             finally { CoUninitialize(); }
-            return Normalize(rectangles, target.Bounds, point, desktop);
+            rectangles.Add(target.Bounds);
+            return rectangles;
         }
 
-        private static void ReadBounds(IAccessible accessible, int childId, List<Rect> rectangles)
+        private static Rect ReadBounds(IAccessible accessible, int childId)
         {
             try
             {
                 int x, y, width, height;
                 object state = accessible.get_accState(childId);
-                if (state is int && ((int)state & 0x18000) != 0) return; // Invisible or offscreen.
+                if (state is int && ((int)state & 0x18000) != 0) return Rect.Empty; // Invisible or offscreen.
                 accessible.accLocation(out x, out y, out width, out height, childId);
-                if (width > 1 && height > 1) rectangles.Add(new Rect(x, y, width, height));
+                if (width > 1 && height > 1) return new Rect(x, y, width, height);
             }
             catch (Exception ex)
             {
                 if (!(ex is COMException || ex is NotImplementedException || ex is ArgumentException || ex is InvalidCastException)) throw;
             }
+            return Rect.Empty;
+        }
+
+        private static void AddCandidate(List<Rect> result, Rect rect, Rect window, Point point, System.Drawing.Rectangle desktop)
+        {
+            if (rect.IsEmpty) return;
+            rect.Offset(-desktop.Left, -desktop.Top); rect.Intersect(window);
+            var pixels = ScreenCapture.PixelRect(rect, desktop.Width, desktop.Height);
+            if (pixels.Width < 2 || pixels.Height < 2) return;
+            rect = new Rect(pixels.X, pixels.Y, pixels.Width, pixels.Height);
+            if (!rect.Contains(point) || rect == window) return;
+            if (result.Count > 0 && (rect == result[result.Count - 1] || !rect.Contains(result[result.Count - 1]))) return;
+            result.Add(rect);
         }
 
         internal static List<Rect> Normalize(IEnumerable<Rect> rectangles, Rect window, Point point, System.Drawing.Rectangle desktop)
         {
             var result = new List<Rect>();
-            foreach (Rect value in rectangles)
-            {
-                if (value.IsEmpty) continue;
-                Rect rect = value; rect.Offset(-desktop.Left, -desktop.Top); rect.Intersect(window);
-                var pixels = ScreenCapture.PixelRect(rect, desktop.Width, desktop.Height);
-                if (pixels.Width < 2 || pixels.Height < 2) continue;
-                rect = new Rect(pixels.X, pixels.Y, pixels.Width, pixels.Height);
-                if (!rect.Contains(point) || rect == window) continue;
-                if (result.Count > 0 && (rect == result[result.Count - 1] || !rect.Contains(result[result.Count - 1]))) continue;
-                result.Add(rect);
-            }
+            foreach (Rect value in rectangles) AddCandidate(result, value, window, point, desktop);
             result.Add(window);
             return result;
         }

@@ -15,14 +15,18 @@ namespace Snapline
         private readonly Action<string> error;
         private readonly HashSet<string> known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Pending> pending = new Dictionary<string, Pending>(StringComparer.OrdinalIgnoreCase);
-        private Timer timer;
+        private const int StableDelay = 60;
+        private Timer timer, wake;
+        private FileSystemWatcher watcher;
+        private readonly object schedule = new object();
+        private DateTime nextWake = DateTime.MaxValue;
         private bool initialized;
         private volatile bool disposed;
         private int scanning;
         private sealed class Pending
         {
             internal long Length;
-            internal DateTime Modified, RetryAfter;
+            internal DateTime Modified, RetryAfter, StableAfter;
             internal int Attempts;
             internal bool Exhausted;
         }
@@ -39,11 +43,60 @@ namespace Snapline
         {
             // Establish the existing-file baseline before returning; this scan only enumerates paths.
             ScanAsync().GetAwaiter().GetResult();
-            timer = new Timer(async delegate { await ScanAsync(); }, null, 700, 700);
+            wake = new Timer(async delegate
+            {
+                lock (schedule) nextWake = DateTime.MaxValue;
+                await ScanAsync();
+            }, null, Timeout.Infinite, Timeout.Infinite);
+            try
+            {
+                watcher = new FileSystemWatcher(folder) { NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size };
+                watcher.Created += Changed;
+                watcher.Changed += Changed;
+                watcher.Renamed += Changed;
+                watcher.Deleted += Changed;
+                watcher.Error += delegate
+                {
+                    // The directory may have been deleted or disconnected. Continue
+                    // polling at the original rate if notifications are no longer reliable.
+                    lock (schedule)
+                        if (!disposed && timer != null) timer.Change(700, 700);
+                    ScheduleScan(1);
+                };
+                watcher.EnableRaisingEvents = true;
+            }
+            catch (Exception ex)
+            {
+                if (!(ex is ArgumentException || ex is IOException || ex is UnauthorizedAccessException
+                    || ex is System.ComponentModel.Win32Exception)) throw;
+                if (watcher != null) watcher.Dispose();
+                watcher = null;
+            }
+            // Cover the gap between baseline and subscription, dropped events and
+            // initially missing folders. No recurring 700 ms full scan when watching.
+            int fallback = watcher == null ? 700 : 10000;
+            timer = new Timer(async delegate { await ScanAsync(); }, null, fallback, fallback);
+            ScheduleScan(1);
+        }
+        private void Changed(object sender, FileSystemEventArgs args)
+        {
+            if (IsImage(args.FullPath) || args is RenamedEventArgs) ScheduleScan(1);
+        }
+        private void ScheduleScan(int delay)
+        {
+            lock (schedule)
+            {
+                if (disposed || wake == null) return;
+                DateTime due = DateTime.UtcNow.AddMilliseconds(delay);
+                if (due >= nextWake) return;
+                nextWake = due;
+                wake.Change(delay, Timeout.Infinite);
+            }
         }
         internal async Task ScanAsync(DateTime? scanTime = null)
         {
-            if (disposed || Interlocked.CompareExchange(ref scanning, 1, 0) != 0) return;
+            if (disposed) return;
+            if (Interlocked.CompareExchange(ref scanning, 1, 0) != 0) { ScheduleScan(StableDelay); return; }
             try
             {
                 if (disposed) return;
@@ -53,34 +106,35 @@ namespace Snapline
                 if (!Directory.Exists(folder)) { initialized = true; return; }
                 try
                 {
-                    var files = Directory.GetFiles(folder).Where(IsImage).ToArray();
+                    var present = new HashSet<string>(Directory.EnumerateFiles(folder).Where(IsImage), StringComparer.OrdinalIgnoreCase);
                     if (!initialized)
                     {
-                        foreach (string file in files) known.Add(file);
+                        known.UnionWith(present);
                         initialized = true;
                         return; // Never ingest a user's existing image library on startup.
                     }
-                    var present = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
                     known.RemoveWhere(x => !present.Contains(x));
                     foreach (string removed in pending.Keys.Where(x => !present.Contains(x)).ToArray()) pending.Remove(removed);
-                    foreach (string file in files)
+                    foreach (string file in present)
                     {
                         if (disposed) return;
                         if (known.Contains(file)) continue;
                         var info = new FileInfo(file);
                         Pending candidate;
-                        if (!pending.TryGetValue(file, out candidate))
+                        if (!pending.TryGetValue(file, out candidate) || candidate.Length != info.Length || candidate.Modified != info.LastWriteTimeUtc)
                         {
-                            pending[file] = new Pending { Length = info.Length, Modified = info.LastWriteTimeUtc };
+                            pending[file] = new Pending { Length = info.Length, Modified = info.LastWriteTimeUtc,
+                                StableAfter = wake == null ? DateTime.MinValue : DateTime.UtcNow.AddMilliseconds(StableDelay) };
+                            ScheduleScan(StableDelay);
                             continue;
                         }
-                        if (candidate.Length != info.Length || candidate.Modified != info.LastWriteTimeUtc)
+                        if (candidate.Exhausted || info.Length == 0) continue;
+                        DateTime due = candidate.StableAfter > candidate.RetryAfter ? candidate.StableAfter : candidate.RetryAfter;
+                        if (now < due)
                         {
-                            candidate.Length = info.Length; candidate.Modified = info.LastWriteTimeUtc;
-                            candidate.Attempts = 0; candidate.Exhausted = false; candidate.RetryAfter = DateTime.MinValue;
+                            ScheduleScan((int)Math.Min(60000, Math.Ceiling((due - now).TotalMilliseconds)));
                             continue;
                         }
-                        if (info.Length == 0 || candidate.Exhausted || now < candidate.RetryAfter) continue;
                         try
                         {
                             // Added and duplicate are both acknowledged only after the store finishes.
@@ -99,6 +153,8 @@ namespace Snapline
                                 candidate.Exhausted = !temporary;
                                 candidate.RetryAfter = now.AddMinutes(1);
                             }
+                            else if (wake != null) candidate.RetryAfter = now.AddMilliseconds(700);
+                            if (!candidate.Exhausted) ScheduleScan(candidate.Attempts >= 12 ? 60000 : 700);
                         }
                     }
                 }
@@ -107,6 +163,15 @@ namespace Snapline
             }
             finally { Interlocked.Exchange(ref scanning, 0); }
         }
-        public void Dispose() { disposed = true; if (timer != null) timer.Dispose(); }
+        public void Dispose()
+        {
+            lock (schedule)
+            {
+                disposed = true;
+                if (timer != null) timer.Dispose();
+                if (wake != null) wake.Dispose();
+            }
+            if (watcher != null) watcher.Dispose();
+        }
     }
 }

@@ -25,6 +25,7 @@ namespace Snapline
         internal readonly Button ScrollLeftButton, ScrollRightButton;
         internal readonly Button PinButton;
         private readonly List<CardSlot> slots = new List<CardSlot>();
+        private readonly ContextMenu cardMenu = Ui.Menu(true);
         private readonly Grid clothesline;
         private readonly TranslateTransform slide = new TranslateTransform();
         private readonly DispatcherTimer scrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
@@ -73,6 +74,8 @@ namespace Snapline
         internal Shelf(Store store)
         {
             this.store = store;
+            cardMenu.Opened += delegate { Busy = true; };
+            cardMenu.Closed += delegate { Busy = false; cardMenu.Items.Clear(); };
             Title = "截图晾衣绳"; Width = 1100; Height = 350;
             Icon = AppIcon.WindowImage();
             WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
@@ -211,7 +214,7 @@ namespace Snapline
         }
         internal Size ImageSize(Shot shot)
         {
-            double scale = Math.Min(Math.Min(180, Width - 40) / shot.Image.PixelWidth, 120.0 / shot.Image.PixelHeight);
+            double scale = Math.Min(Math.Min(Store.CardWidth, Width - 40) / shot.Image.PixelWidth, (double)Store.CardHeight / shot.Image.PixelHeight);
             return new Size(shot.Image.PixelWidth * scale, shot.Image.PixelHeight * scale);
         }
         private void UpdateEdgeHover(Point point)
@@ -434,7 +437,15 @@ namespace Snapline
                 finally { Busy = false; leaveSince = DateTime.MinValue; }
             };
             image.MouseLeftButtonUp += delegate(object sender, MouseButtonEventArgs e) { if (!dragging && e.ClickCount == 1) click.Start(); };
-            var context = Ui.Menu(true);
+            // A single menu serves the row. Bind commands only for the requested card.
+            outer.ContextMenu = cardMenu;
+            outer.ContextMenuOpening += delegate { PopulateCardMenu(shot); };
+            return outer;
+        }
+        private void PopulateCardMenu(Shot shot)
+        {
+            var context = cardMenu;
+            context.Items.Clear();
             AddMenu(context, "复制图片", delegate { Copy(shot); });
             AddMenu(context, "预览", delegate { OpenPreview(shot, false); });
             AddMenu(context, "标注", delegate { OpenPreview(shot, true); });
@@ -448,9 +459,6 @@ namespace Snapline
                 store.Replace(shot, repaired); Status("已恢复图片显示，仅修改应用副本。");
             });
             AddMenu(context, "移除副本", delegate { store.Remove(shot); });
-            context.Opened += delegate { Busy = true; }; context.Closed += delegate { Busy = false; };
-            outer.ContextMenu = context;
-            return outer;
         }
         private static void AddMenu(ContextMenu menu, string title, Action action)
         {
