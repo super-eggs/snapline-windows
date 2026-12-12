@@ -1,5 +1,31 @@
 [
   {
+    "tag": "v1.2.0",
+    "date": "2026-12-12",
+    "notes": {
+      "zh": [
+        "截图时按逗号或句号回放历史，按 Esc 回到本次选区。框选前后都能直接点击「上一张」「下一张」。",
+        "按 Ctrl+M 显示或隐藏截图瞬间的鼠标指针。选区覆盖指针时，复制、保存和贴图都会保留你的选择。",
+        "控件边框先高亮，父级在后台继续识别。用滚轮切换层级，按 Tab 切换整窗和控件，按 R 复用上次选区。",
+        "截图工具栏新增半透明荧光笔，形状和线条按组展开。快捷键面板会避开工具栏，全屏时保留两行常用操作。",
+        "减少历史缩略图占用的内存，加快选区微调和截图文件夹收集。纯截图版和文字识别版均包含以上改进。"
+      ],
+      "en": [
+        "Press comma or period to browse previous captures. Esc restores your current selection. The history buttons work before and after you select an area.",
+        "Press Ctrl+M to show or hide the pointer captured at the start. Your choice carries over when you copy, save or pin a region that includes the pointer.",
+        "Snapline highlights the control under the pointer while it finds parent elements in the background. Scroll to change levels, press Tab to switch between windows and controls, or press R to reuse the last region.",
+        "Highlight text with a translucent marker and expand grouped shape and line tools. In full-screen captures, the shortcut panel keeps just the history and pointer controls.",
+        "History thumbnails use less memory. Fine adjustments and screenshot folder collection are faster. Both editions include these changes."
+      ],
+      "original": []
+    },
+    "url": "https://github.com/super-eggs/snapline-windows/releases/tag/v1.2.0",
+    "installer": "https://github.com/super-eggs/snapline-windows/releases/download/v1.2.0/Snapline-Setup-1.2.0-x64.exe",
+    "portable": "https://github.com/super-eggs/snapline-windows/releases/download/v1.2.0/Snapline-Portable-1.2.0-x64.zip",
+    "ocrInstaller": "https://github.com/super-eggs/snapline-windows/releases/download/v1.2.0/Snapline-OCR-Setup-1.2.0-x64.exe",
+    "ocrPortable": "https://github.com/super-eggs/snapline-windows/releases/download/v1.2.0/Snapline-OCR-Portable-1.2.0-x64.zip"
+  },
+  {
     "tag": "v1.1.0",
     "date": "2026-11-27",
     "notes": {
